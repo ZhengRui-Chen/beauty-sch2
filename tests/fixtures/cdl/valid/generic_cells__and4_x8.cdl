@@ -1,0 +1,12 @@
+.SUBCKT AND4_X8 A B C D Y VDD VSS
+MNA0 ny A n1 VSS nfet W=0.34u L=0.11u
+MNB0 n1 B n2 VSS nfet W=0.30u L=0.11u
+MNC0 n2 C n3 VSS nfet W=0.27u L=0.11u
+MND0 n3 D VSS VSS nfet W=0.25u L=0.11u
+MPA0 ny A VDD VDD pfet W=0.52u L=0.11u
+MPB0 ny B VDD VDD pfet W=0.50u L=0.11u
+MPC0 ny C VDD VDD pfet W=0.48u L=0.11u
+MPD0 ny D VDD VDD pfet W=0.46u L=0.11u
+MPINV0 Y ny VDD VDD pfet W=0.60u L=0.11u
+MNINV0 Y ny VSS VSS nfet W=0.37u L=0.11u
+.ENDS AND4_X8

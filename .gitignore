@@ -1,0 +1,37 @@
+.venv/
+.worktrees/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+
+# Local/private netlists (IP-sensitive)
+/*.cdl
+/*.spi
+/tests/fixtures/cdl/local_sources/
+/tests/fixtures/cdl/local_subckts/
+beauty_sch_test.png
+cdl_stats_local_subckts*
+
+# Packaging/build
+build/
+dist/
+*.egg-info/
+
+# Test/coverage
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Type checking / lint caches
+.mypy_cache/
+.ruff_cache/
+
+# IDE/editor
+.idea/
+
+# OS
+.DS_Store
