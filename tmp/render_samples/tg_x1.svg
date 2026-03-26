@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="cell-tg_x1" width="180" height="160" viewBox="0 0 180 160">
+<title>TG_X1</title>
+<g id="rails">
+<line x1="0" y1="20" x2="180" y2="20" class="rail rail-vdd" stroke="#111" stroke-width="2" stroke-linecap="round" />
+<line x1="0" y1="140" x2="180" y2="140" class="rail rail-vss" stroke="#111" stroke-width="2" stroke-linecap="round" />
+<text x="4" y="16" class="label rail-label" fill="#111" font-size="12">VDD</text>
+<text x="4" y="136" class="label rail-label" fill="#111" font-size="12">VSS</text>
+</g>
+<g id="wires">
+<line x1="90" y1="40" x2="90" y2="70" class="wire wire-en_n" stroke="#111" stroke-width="1.5" stroke-linecap="round" />
+<line x1="90" y1="90" x2="90" y2="120" class="wire wire-en_p" stroke="#111" stroke-width="1.5" stroke-linecap="round" />
+<line x1="40" y1="80" x2="70" y2="80" class="wire wire-l" stroke="#111" stroke-width="1.5" stroke-linecap="round" />
+<line x1="110" y1="80" x2="140" y2="80" class="wire wire-r" stroke="#111" stroke-width="1.5" stroke-linecap="round" />
+</g>
+<g id="symbols">
+<line x1="70" y1="80" x2="84" y2="80" class="symbol-detail symbol-detail-left_terminal" stroke="#111" stroke-width="1.5" stroke-linecap="round" />
+<line x1="96" y1="80" x2="110" y2="80" class="symbol-detail symbol-detail-right_terminal" stroke="#111" stroke-width="1.5" stroke-linecap="round" />
+<line x1="84" y1="74" x2="84" y2="86" class="symbol-detail symbol-detail-left_channel" stroke="#111" stroke-width="1.5" stroke-linecap="round" />
+<line x1="96" y1="74" x2="96" y2="86" class="symbol-detail symbol-detail-right_channel" stroke="#111" stroke-width="1.5" stroke-linecap="round" />
+<line x1="90" y1="70" x2="90" y2="74" class="symbol-detail symbol-detail-top_gate" stroke="#111" stroke-width="1.5" stroke-linecap="round" />
+<line x1="90" y1="86" x2="90" y2="90" class="symbol-detail symbol-detail-bottom_gate" stroke="#111" stroke-width="1.5" stroke-linecap="round" />
+</g>
+<g id="junctions">
+</g>
+</svg>

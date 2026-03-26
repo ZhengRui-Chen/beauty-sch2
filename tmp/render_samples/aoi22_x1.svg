@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="cell-aoi22_x1" width="200" height="150" viewBox="0 0 200 150">
+<title>AOI22_X1</title>
+<g id="rails">
+<line x1="0" y1="20" x2="200" y2="20" class="rail rail-vdd" />
+<line x1="0" y1="130" x2="200" y2="130" class="rail rail-vss" />
+<text x="4" y="16" class="label rail-label">VDD</text>
+<text x="4" y="126" class="label rail-label">VSS</text>
+</g>
+<g id="wires">
+<line x1="40" y1="60" x2="40" y2="20" class="wire wire-vdd" />
+<line x1="40" y1="80" x2="40" y2="130" class="wire wire-vss" />
+</g>
+<g id="symbols">
+<rect x="60" y="50" width="80" height="60" class="symbol symbol-residual_box" />
+<text x="62" y="46" class="label symbol-label">RESIDUAL</text>
+</g>
+<g id="junctions">
+</g>
+</svg>
