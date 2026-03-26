@@ -29,6 +29,7 @@ from beauty_sch.cdl import (
     parse_cdl_file,
 )
 from beauty_sch.logging_utils import configure_logging, get_logger
+from beauty_sch.schematic import render_subckt
 
 APP_NAME = "beauty-sch"
 LOGO = """╔╗ ┌─┐┌─┐┬ ┬┌┬┐┬ ┬╔═╗┌─┐┬ ┬
@@ -68,9 +69,13 @@ def main(argv: list[str] | None = None) -> int:
         POSIX-like exit code (0 for success).
     """
 
+    resolved_argv = list(argv) if argv is not None else sys.argv[1:]
+    if _is_render_cell_mode(resolved_argv):
+        return _main_render_cell(resolved_argv[1:])
+
     parser = _build_arg_parser()
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(resolved_argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
@@ -87,22 +92,20 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging(level=args.log_level)
     logger = get_logger("main")
 
-    mapping: CdlDeviceMapping
-    if args.mapping is None:
-        logger.warning("No mapping provided; using a permissive default mapping.")
-        mapping = _default_mapping()
-    else:
-        mapping = _load_mapping_from_py(args.mapping, name=args.mapping_name)
-
-    netlist = parse_cdl_file(args.cdl, mapping=mapping)
-    if args.list_subckts:
-        for name in sorted(netlist.subckts):
-            logger.info("subckt: %s", name)
-        return 0
-
-    subckt = _select_subckt(netlist.subckts, requested=args.subckt, logger=logger)
+    mapping = _resolve_mapping(
+        mapping_path=args.mapping,
+        mapping_name=args.mapping_name,
+        logger=logger,
+    )
+    subckt, exit_code = _load_selected_subckt(
+        cdl_path=args.cdl,
+        mapping=mapping,
+        list_subckts=args.list_subckts,
+        requested_subckt=args.subckt,
+        logger=logger,
+    )
     if subckt is None:
-        return 2
+        return exit_code
 
     _log_subckt_summary(subckt, logger=logger)
 
@@ -135,6 +138,90 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("Wrote PNG: %s", args.png_out)
 
     return 0
+
+
+def _main_render_cell(argv: list[str]) -> int:
+    if "--version" in argv:
+        print(_banner())
+        return 0
+
+    parser = _build_render_cell_arg_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    if args.version:
+        print(_banner())
+        return 0
+
+    print(_banner())
+
+    configure_logging(level=args.log_level)
+    logger = get_logger("main")
+
+    mapping = _resolve_mapping(
+        mapping_path=args.mapping,
+        mapping_name=args.mapping_name,
+        logger=logger,
+    )
+    subckt, exit_code = _load_selected_subckt(
+        cdl_path=args.cdl,
+        mapping=mapping,
+        list_subckts=args.list_subckts,
+        requested_subckt=args.subckt,
+        logger=logger,
+    )
+    if subckt is None:
+        return exit_code
+
+    result = render_subckt(subckt)
+    args.svg_out.write_text(result.svg_text, encoding="utf-8")
+    logger.info("Wrote SVG: %s", args.svg_out)
+    return 0
+
+
+def _is_render_cell_mode(argv: list[str]) -> bool:
+    if not argv or argv[0] != "render-cell":
+        return False
+
+    rest = argv[1:]
+    render_flags = {"-h", "--help", "--version", "--svg-out"}
+    if any(flag in rest for flag in render_flags):
+        return True
+
+    # Disambiguation fallback: if the first token is an existing file path,
+    # keep analysis mode to support a CDL file literally named "render-cell".
+    return not Path(argv[0]).exists()
+
+
+def _resolve_mapping(
+    *, mapping_path: Path | None, mapping_name: str, logger: logging.Logger
+) -> CdlDeviceMapping:
+    if mapping_path is None:
+        logger.warning("No mapping provided; using a permissive default mapping.")
+        return _default_mapping()
+    return _load_mapping_from_py(mapping_path, name=mapping_name)
+
+
+def _load_selected_subckt(
+    *,
+    cdl_path: Path,
+    mapping: CdlDeviceMapping,
+    list_subckts: bool,
+    requested_subckt: str | None,
+    logger: logging.Logger,
+) -> tuple[Subckt | None, int]:
+    netlist = parse_cdl_file(cdl_path, mapping=mapping)
+    if list_subckts:
+        for name in sorted(netlist.subckts):
+            logger.info("subckt: %s", name)
+        return None, 0
+
+    subckt = _select_subckt(netlist.subckts, requested=requested_subckt, logger=logger)
+    if subckt is None:
+        return None, 2
+    return subckt, 0
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -186,6 +273,55 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dot-out", type=Path, default=None, help="Write DOT to path")
     parser.add_argument("--png-out", type=Path, default=None, help="Write PNG to path")
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        help="Logging level (e.g. DEBUG, INFO, WARNING)",
+    )
+    return parser
+
+
+def _build_render_cell_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Render a selected flat CDL subckt to SVG."
+    )
+    parser.add_argument(
+        "cdl",
+        type=Path,
+        help="Path to a CDL netlist file",
+    )
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Print version and exit",
+    )
+    parser.add_argument(
+        "--mapping",
+        type=Path,
+        default=None,
+        help="Python file that provides a CdlDeviceMapping",
+    )
+    parser.add_argument(
+        "--mapping-name",
+        default="example_mapping",
+        help="Attribute in --mapping to load (function or variable)",
+    )
+    parser.add_argument(
+        "--subckt",
+        default=None,
+        help="Subckt name to render (required if multiple subckts)",
+    )
+    parser.add_argument(
+        "--list-subckts",
+        action="store_true",
+        help="List available subckts and exit",
+    )
+    parser.add_argument(
+        "--svg-out",
+        type=Path,
+        required=True,
+        help="Write rendered SVG to path",
+    )
     parser.add_argument(
         "--log-level",
         default="INFO",
