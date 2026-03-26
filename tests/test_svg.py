@@ -18,6 +18,15 @@ def _sample_draw_cell() -> DrawCell:
         height=140.0,
         symbols=[
             Symbol(
+                symbol_id="sym_p0",
+                symbol_type="pmos",
+                x=20.0,
+                y=58.0,
+                width=20.0,
+                height=24.0,
+                label="MP0",
+            ),
+            Symbol(
                 symbol_id="sym_n0",
                 symbol_type="nmos",
                 x=60.0,
@@ -66,6 +75,7 @@ def test_draw_cell_to_svg_contains_expected_primitives_and_labels() -> None:
     assert "</svg>" in svg
     assert 'stroke="#111"' in svg
     assert 'fill="none"' in svg
+    assert "symbol-detail" in svg
     assert 'id="cell-cell_x1"' in svg
     assert "<title>CELL_X1</title>" in svg
     assert "<line " in svg
@@ -127,14 +137,87 @@ def test_draw_cell_to_svg_normalized_snapshot() -> None:
             "</g>",
             '<g id="symbols">',
             (
-                '<rect x="60" y="58" width="20" height="24" '
-                'class="symbol symbol-nmos" fill="none" stroke="#111" '
-                'stroke-width="1.5" />'
+                '<line x1="28" y1="60.4" x2="28" y2="79.6" '
+                'class="symbol-detail symbol-detail-gate" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="36" y1="62.8" x2="36" y2="77.2" '
+                'class="symbol-detail symbol-detail-channel" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="36" y1="62.8" x2="40" y2="62.8" '
+                'class="symbol-detail symbol-detail-source_terminal" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="36" y1="77.2" x2="40" y2="77.2" '
+                'class="symbol-detail symbol-detail-drain_terminal" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="40" y1="58" x2="40" y2="62.8" '
+                'class="symbol-detail symbol-detail-source_pin_stub" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="40" y1="77.2" x2="40" y2="82" '
+                'class="symbol-detail symbol-detail-drain_pin_stub" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="20" y1="70" x2="23" y2="70" '
+                'class="symbol-detail symbol-detail-gate_link" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<circle cx="25" cy="70" r="2" class="symbol-bubble" '
+                'fill="none" stroke="#111" stroke-width="1.5" />'
+            ),
+            (
+                '<line x1="68" y1="60.4" x2="68" y2="79.6" '
+                'class="symbol-detail symbol-detail-gate" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="76" y1="62.8" x2="76" y2="77.2" '
+                'class="symbol-detail symbol-detail-channel" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="76" y1="62.8" x2="80" y2="62.8" '
+                'class="symbol-detail symbol-detail-source_terminal" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="76" y1="77.2" x2="80" y2="77.2" '
+                'class="symbol-detail symbol-detail-drain_terminal" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="80" y1="58" x2="80" y2="62.8" '
+                'class="symbol-detail symbol-detail-source_pin_stub" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="80" y1="77.2" x2="80" y2="82" '
+                'class="symbol-detail symbol-detail-drain_pin_stub" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
+            ),
+            (
+                '<line x1="60" y1="70" x2="68" y2="70" '
+                'class="symbol-detail symbol-detail-gate_link" stroke="#111" '
+                'stroke-width="1.5" stroke-linecap="round" />'
             ),
             (
                 '<rect x="120" y="50" width="60" height="40" '
                 'class="symbol symbol-residual_box" fill="none" stroke="#111" '
                 'stroke-width="1.5" />'
+            ),
+            (
+                '<text x="22" y="54" class="label symbol-label" fill="#111" '
+                'font-size="12">MP0</text>'
             ),
             (
                 '<text x="62" y="54" class="label symbol-label" fill="#111" '

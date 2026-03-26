@@ -12,6 +12,7 @@ from beauty_sch.schematic.draw_ir import (
     Wire,
     WireSegment,
 )
+from beauty_sch.schematic.glyphs import GlyphSpec, MosGlyphKind, build_mos_glyph
 
 
 def draw_cell_to_svg(draw_cell: DrawCell) -> str:
@@ -95,13 +96,7 @@ def _render_symbols(symbols: list[Symbol]) -> list[str]:
     ordered = sorted(symbols, key=lambda symbol: (symbol.x, symbol.y, symbol.symbol_id))
     lines = ['<g id="symbols">']
     for symbol in ordered:
-        token = _css_token(symbol.symbol_type)
-        lines.append(
-            f'<rect x="{_fmt_num(symbol.x)}" y="{_fmt_num(symbol.y)}" '
-            f'width="{_fmt_num(symbol.width)}" height="{_fmt_num(symbol.height)}" '
-            f'class="symbol symbol-{token}" fill="none" stroke="#111" '
-            'stroke-width="1.5" />'
-        )
+        lines.extend(_render_symbol_shape(symbol))
     for symbol in ordered:
         if symbol.label is None:
             continue
@@ -113,6 +108,62 @@ def _render_symbols(symbols: list[Symbol]) -> list[str]:
         )
     lines.append("</g>")
     return lines
+
+
+def _render_symbol_shape(symbol: Symbol) -> list[str]:
+    if symbol.symbol_type == "pmos":
+        return _render_glyph(symbol, build_mos_glyph(MosGlyphKind.PMOS))
+    if symbol.symbol_type == "nmos":
+        return _render_glyph(symbol, build_mos_glyph(MosGlyphKind.NMOS))
+    if symbol.symbol_type == "tg_pair":
+        return _render_glyph(symbol, build_mos_glyph(MosGlyphKind.TG_PAIR))
+    return [_render_symbol_box(symbol)]
+
+
+def _render_symbol_box(symbol: Symbol) -> str:
+    token = _css_token(symbol.symbol_type)
+    return (
+        f'<rect x="{_fmt_num(symbol.x)}" y="{_fmt_num(symbol.y)}" '
+        f'width="{_fmt_num(symbol.width)}" height="{_fmt_num(symbol.height)}" '
+        f'class="symbol symbol-{token}" fill="none" stroke="#111" '
+        'stroke-width="1.5" />'
+    )
+
+
+def _render_glyph(symbol: Symbol, glyph: GlyphSpec) -> list[str]:
+    scale_x = symbol.width / glyph.width
+    scale_y = symbol.height / glyph.height
+    lines: list[str] = []
+    for line in glyph.lines:
+        lines.append(
+            _detail_line(
+                symbol.x + line.x1 * scale_x,
+                symbol.y + line.y1 * scale_y,
+                symbol.x + line.x2 * scale_x,
+                symbol.y + line.y2 * scale_y,
+                f"symbol-detail-{line.role}",
+            )
+        )
+    for circle in glyph.circles:
+        lines.append(
+            f'<circle cx="{_fmt_num(symbol.x + circle.cx * scale_x)}" '
+            f'cy="{_fmt_num(symbol.y + circle.cy * scale_y)}" '
+            f'r="{_fmt_num(circle.radius * min(scale_x, scale_y))}" '
+            f'class="symbol-{circle.role}" fill="{"#111" if circle.fill else "none"}" '
+            'stroke="#111" stroke-width="1.5" />'
+        )
+    return lines
+
+
+def _detail_line(
+    x1: float, y1: float, x2: float, y2: float, detail_class: str
+) -> str:
+    return (
+        f'<line x1="{_fmt_num(x1)}" y1="{_fmt_num(y1)}" '
+        f'x2="{_fmt_num(x2)}" y2="{_fmt_num(y2)}" '
+        f'class="symbol-detail {detail_class}" stroke="#111" '
+        'stroke-width="1.5" stroke-linecap="round" />'
+    )
 
 
 def _render_junctions(junctions: list[Junction]) -> list[str]:
