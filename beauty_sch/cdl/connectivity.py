@@ -68,6 +68,7 @@ class NetRoleRules:
         "VDDD",
         "VBAT",
         "VPP",
+        "VNW",
     )
     ground_nets: tuple[str, ...] = (
         "0",
@@ -77,6 +78,7 @@ class NetRoleRules:
         "VSSA",
         "VSSD",
         "VSSIO",
+        "VPW",
     )
 
 

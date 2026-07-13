@@ -14,7 +14,6 @@ from beauty_sch.drawing.ir import (
     DevicePlacement,
     DrawingStage,
     GridPoint,
-    NetLabel,
     PortSide,
     Primitive,
     SchematicProblem,
@@ -24,6 +23,7 @@ from beauty_sch.drawing.ir import (
     route_pin_points,
     terminal_point,
 )
+from beauty_sch.drawing.presentation import presentation_conflicts
 from beauty_sch.drawing.problem import (
     can_hide_bulk_net,
     can_hide_bulk_terminal,
@@ -474,6 +474,19 @@ def evaluate_routing(
     """Validate electrical connectivity and score orthogonal route aesthetics."""
 
     hard = list(evaluate_placement(state).hard_violations)
+    allow_bulk_only_well = rules.enables(DrawingRuleId.BULK_ONLY_WELL_HIDDEN)
+    mux_shared_data_nets = set(
+        filter(
+            None,
+            dict(state.annotations).get("mux_shared_data_nets", "").split("|"),
+        )
+    )
+    mux_source_input_nets = set(
+        filter(
+            None,
+            dict(state.annotations).get("mux_source_input_nets", "").split("|"),
+        )
+    )
     route_by_net = {route.net: route for route in state.routes}
     hidden_by_net = {route.net: set(route.hidden_terminals) for route in state.routes}
     terminal_owners: dict[GridPoint, set[str]] = {}
@@ -541,7 +554,11 @@ def evaluate_routing(
             for terminal in route.hidden_terminals
             if not (
                 can_hide_bulk_terminal(state.problem, terminal, route.net)
-                and can_hide_bulk_net(state.problem, route.net)
+                and can_hide_bulk_net(
+                    state.problem,
+                    route.net,
+                    allow_bulk_only_well=allow_bulk_only_well,
+                )
             )
             and not (
                 route.net in known_nets
@@ -552,7 +569,11 @@ def evaluate_routing(
                     has_net_label=any(
                         label.text == route.net for label in route.labels
                     ),
-                    allow_bulk_only=can_hide_bulk_net(state.problem, route.net),
+                    allow_bulk_only=can_hide_bulk_net(
+                        state.problem,
+                        route.net,
+                        allow_bulk_only_well=allow_bulk_only_well,
+                    ),
                 )
             )
         )
@@ -733,6 +754,14 @@ def evaluate_routing(
             prefers_local_labels(state.problem, net.name)
             or hybrid_gate_labels
             or net.role in {NetRole.POWER, NetRole.GROUND}
+            or (
+                rules.enables(DrawingRuleId.SHARED_MUX_DATA_LABELS)
+                and net.name in mux_shared_data_nets
+            )
+            or (
+                rules.enables(DrawingRuleId.MUX_SOURCE_INPUT_LABELS)
+                and net.name in mux_source_input_nets
+            )
         )
         hidden_port_count = sum(terminal.startswith("port:") for terminal in hidden)
         effective_pin_count = len(unique_pin_points) + hidden_port_count
@@ -861,7 +890,8 @@ def evaluate_tidy(
                 continue
     cycle_count = sum(_graph_cycle_count(edges) for edges in edges_by_net.values())
     doglegs = sum(_short_run_count(edges) for edges in edges_by_net.values())
-    label_clutter, label_conflicts = _label_clutter(state)
+    text_conflicts = presentation_conflicts(state)
+    label_clutter = text_conflicts.total / max(1, text_conflicts.text_items)
     bounds = state.presentation_bounds
     whitespace = 0.0
     if bounds is not None and state.placements:
@@ -879,7 +909,7 @@ def evaluate_tidy(
                 "label_clutter",
                 label_clutter,
                 0.20,
-                f"label conflicts={label_conflicts}",
+                text_conflicts.evidence,
             ),
             CostComponent("route_polish", routing.total, 0.20),
         ),
@@ -1121,10 +1151,18 @@ def simplify_path(path: WirePath) -> WirePath:
 def _active_net_count(state: SchematicState) -> int:
     """Return a geometry-independent denominator for routing normalization."""
 
+    hidden_by_net = {route.net: set(route.hidden_terminals) for route in state.routes}
     return max(
         1,
         sum(
-            len({point for _terminal, point in route_pin_points(state, net.name)}) >= 2
+            len(
+                {
+                    point
+                    for terminal, point in route_pin_points(state, net.name)
+                    if terminal not in hidden_by_net.get(net.name, set())
+                }
+            )
+            >= 2
             for net in state.problem.nets
         ),
     )
@@ -1297,74 +1335,6 @@ def _unit_length_run_count(starts: set[int]) -> int:
     if run_length == 1:
         count += 1
     return count
-
-
-type _LabelBox = tuple[float, float, float, float]
-
-
-def _label_clutter(state: SchematicState) -> tuple[float, int]:
-    """Estimate collisions among rendered labels and device footprints."""
-
-    labels = [label for route in state.routes for label in route.labels]
-    boxes = [(_label_box(label), label.point) for label in labels]
-    conflicts = 0
-    for index, (left_box, left_point) in enumerate(boxes):
-        for right_box, right_point in boxes[index + 1 :]:
-            if left_point != right_point and _boxes_overlap(left_box, right_box):
-                conflicts += 1
-        for placement in state.placements:
-            if placement.center != left_point and _box_contains(
-                left_box, placement.center
-            ):
-                conflicts += 1
-    return conflicts / max(1, len(labels)), conflicts
-
-
-def _label_box(label: NetLabel) -> _LabelBox:
-    width = max(0.8, len(label.text) * 0.18)
-    stub = 0.45
-    half_height = 0.22
-    if label.side == PortSide.LEFT:
-        return (
-            label.point.x - stub - width,
-            label.point.y - half_height,
-            label.point.x - stub,
-            label.point.y + half_height,
-        )
-    if label.side == PortSide.RIGHT:
-        return (
-            label.point.x + stub,
-            label.point.y - half_height,
-            label.point.x + stub + width,
-            label.point.y + half_height,
-        )
-    half_width = width / 2
-    if label.side == PortSide.TOP:
-        return (
-            label.point.x - half_width,
-            label.point.y - stub - 0.45,
-            label.point.x + half_width,
-            label.point.y - stub,
-        )
-    return (
-        label.point.x - half_width,
-        label.point.y + stub,
-        label.point.x + half_width,
-        label.point.y + stub + 0.45,
-    )
-
-
-def _boxes_overlap(left: _LabelBox, right: _LabelBox) -> bool:
-    return not (
-        left[2] <= right[0]
-        or right[2] <= left[0]
-        or left[3] <= right[1]
-        or right[3] <= left[1]
-    )
-
-
-def _box_contains(box: _LabelBox, point: GridPoint) -> bool:
-    return box[0] <= point.x <= box[2] and box[1] <= point.y <= box[3]
 
 
 def _manhattan_mst_length(points: tuple[GridPoint, ...]) -> int:

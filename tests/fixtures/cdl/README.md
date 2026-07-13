@@ -12,10 +12,16 @@ Committed fixtures under `valid/` are synthetic and safe to publish:
 - Device sizes use arbitrary, non-process-specific values.
 - `pipeline_inv_x1`, `pipeline_nand2_x1`, `pipeline_nor2_x1`,
   `pipeline_tg_x1`, `pipeline_body_bias_inv`, `pipeline_explicit_body_inv`,
-  `pipeline_separate_well_inv`, and `pipeline_diode_x1` are small, manually
+  `pipeline_separate_well_inv`, `pipeline_dual_tg_mux_x1`,
+  `pipeline_conditioned_dual_tg_mux_x1`, and `pipeline_diode_x1` are small,
+  manually
   inspectable drawing-flow fixtures. The body-bias cells verify that signal,
-  opposite-rail, and independent-well bulks remain explicit; the diode cell
-  exercises non-MOS placement, rotation-ready anchors, and port legalization.
+  opposite-rail, and debug-requested well bulks remain explicit, while the IEEE
+  profile hides a polarity-correct bulk-only well without changing its net.
+  The dual-mux cell verifies topology-only bank recognition, atomic semantic
+  partitions, translated lane templates, recursive source conditioning, and
+  checked shared-net labels. The diode cell exercises non-MOS placement,
+  rotation-ready anchors, and port legalization.
 
 Local/private fixtures (not tracked by git):
 - `local_sources/`: Place IP-sensitive netlists here (`.cdl`/`.spi` are treated the same).

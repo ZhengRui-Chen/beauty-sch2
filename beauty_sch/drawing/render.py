@@ -392,11 +392,9 @@ def _long_text_extent(
     text: str,
     side: PortSide,
 ) -> tuple[GridPoint, ...]:
-    """Reserve conservative grid width only for unusually long labels."""
+    """Reserve conservative grid width for every rendered label."""
 
-    if len(text) <= 12:
-        return ()
-    extent = math.ceil(len(text) * 0.32)
+    extent = max(1, math.ceil(len(text) * 0.32))
     if side == PortSide.LEFT:
         return (GridPoint(point.x - extent, point.y),)
     if side == PortSide.RIGHT:

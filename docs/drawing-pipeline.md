@@ -24,7 +24,7 @@ SchematicProblem
   ├─ partition ── groups of original primitive IDs
   ├─ place ────── integer centers, orientations, port anchors
   ├─ route ────── orthogonal paths, junctions, labels, hidden pins
-  └─ tidy ─────── topology-preserving route simplification
+  └─ tidy ─────── route simplification and text/graphics clearance
          │
          ├─ independent electrical/aesthetic evaluation
          └─ skin + SVG
@@ -56,8 +56,8 @@ Routes separate electrical meaning from visual presentation:
 - `paths` are physical orthogonal wires;
 - `junctions` are same-net electrical contacts and render as solid dots;
 - equal `NetLabel.text` values create a checked virtual connection;
-- `hidden_terminals` can suppress MOS bulk pins, or a port represented by a
-  same-name label;
+- `hidden_terminals` can suppress MOS bulk pins, a polarity-correct bulk-only
+  well port, or a port represented by a same-name label;
 - a clean different-net X crossing is not a connection; the publication skin
   leaves two plain lines with no dot or overlay, while debug rendering may add
   an explicit white gap.
@@ -71,10 +71,11 @@ by configuration and the CLI.
 
 `StageContext` carries a deterministic seed, observer callbacks, the cost
 model, and one immutable `DrawingRuleSet`. The same rule object reaches every
-stage. Geometry pitch, TG mirroring, center taps, control/data labels, local
-supplies, latch feedback, and crossing policy therefore change through one
-injection point instead of scattered booleans. Algorithms can emit candidates
-during an optimization loop; the pipeline always returns the selected
+stage. Geometry pitch, TG mirroring, center taps, mux-bank labels, bulk-only
+well hiding, local supplies, latch feedback, and crossing policy therefore
+change through one injection point instead of scattered booleans. Algorithms
+can emit candidates during an optimization loop; the pipeline always returns
+the selected
 input/partition/place/route/tidy boundary snapshots.
 
 The pipeline expands the Cartesian portfolio across all four stages. It does
@@ -100,10 +101,10 @@ plugin that changes the original problem, schema, or any upstream-stage field.
 
 | Stage | Reference | Optimizing alternative |
 |---|---|---|
-| partition | `flat` | `connectivity`: semantic DFF blocks first, then weighted signal-net modularity with partition-size legalization |
-| place | `cmos-row`: VDD top, PMOS upper row, NMOS lower row, shared gates aligned | `topology`: parallel banks across, series chains down, mirrored transmission gates, reciprocal-latch templates, and compound motifs; `annealing`: seeded cost search |
+| partition | `flat` | `connectivity`: semantic DFF and parallel TG-mux blocks first, then weighted signal-net modularity with partition-size legalization |
+| place | `cmos-row`: VDD top, PMOS upper row, NMOS lower row, shared gates aligned | `topology`: parallel banks across, series chains down, mirrored transmission gates, reciprocal-latch templates, symmetric TG-mux lanes, and compound motifs; `annealing`: seeded cost search |
 | route | `manhattan`: length-first obstacle-aware search | `astar`: bend/crossing-aware multi-source search; both may choose checked labels and hidden bulks |
-| tidy | `noop` | `orthogonal`: remove repeated points, cycles, collinear points, and duplicate paths transactionally |
+| tidy | `noop` | `orthogonal`: remove repeated points, cycles, collinear points, and duplicate paths, then minimize text/text, text/symbol, text/wire, and text/stub collisions transactionally |
 
 `AStarRouter` and `ManhattanRouter` expose `use_net_labels` and `hide_bulk`.
 Setting both to `False` produces a fully wired diagnostic schematic without
@@ -116,6 +117,16 @@ template, while CK/CKB are produced by a distinct clock-phase block. The DFF
 routing template assigns the forward data, state feedback, and complementary
 feedback to adjacent but different lanes. Natural feedback crossings remain
 inside the latch blocks instead of sharing the external D/Q line.
+
+For a structurally recognized complementary TG-mux bank, partitioning emits
+`shared_data_logic` plus one atomic `mux_lane_N` per output. The same recognizer
+drives placement and routing, so partition names cannot drift away from the
+geometry. Every lane contains its select-phase inverter, two complementary
+transmission gates, and output inverter. Lanes reuse one vertical-translation
+template; mux state/output nets stay physical, while repeated source inputs,
+remote select phases, and shared conditioned data use checked local labels.
+Unary conditioning stages before a shared data source are placed and routed as
+a compact source chain rather than falling back to depth-only placement.
 
 The implementation is intentionally a complete baseline rather than a claim
 of optimality. KL/spectral partitioning, Euler-path CMOS placement, ILP
@@ -132,7 +143,7 @@ evidence, and hard violations.
 | partition | signal cut, balance, oversize, complementary-motif split, fragmentation | every primitive appears exactly once |
 | place | visible-pin HPWL, PMOS/NMOS convention, gate alignment, port side, whitespace | all devices/ports present; no symbol overlap; ports remain outside the device footprint |
 | route | detour, crossing, bends, wire length, cycles, label use, non-gate label substitution | physical plus virtual-label connectivity; legal hidden pins; exact junctions; no ambiguous contacts, shared edges, symbol penetration, floating/dangling geometry, or ports inside the device footprint |
-| tidy | route cycles, short doglegs, canvas whitespace, route polish | all routing hard checks are recomputed |
+| tidy | route cycles, short doglegs, canvas whitespace, categorized text/graphics collisions, route polish | all routing hard checks are recomputed |
 
 The final evaluator does not trust a score stored by an optimizer. It recomputes
 all four reports from the final geometry. If any open, overlap, illegal shared
@@ -179,14 +190,19 @@ final.svg
 Input/partition SVGs show diagnostic cards. Placement SVG shows airwires. Route
 and tidy SVGs show physical wires, net labels, solid same-net junctions, and
 plain different-net crossings without a publication overlay.
+The IEEE renderer and tidy evaluator share one logical text geometry model.
+The tidier keeps label anchors electrically unchanged, enumerates presentation
+directions, and emits each strictly improving collision state through the stage
+observer before selecting the clean result.
 Each JSON snapshot records its content digest and parent digest, so changing an
 upstream algorithm naturally identifies all downstream state that must be
 regenerated.
 
 `IeeeSkin` is the default publication view: monochrome 9 pt typography,
 double-line MOS gate/channel geometry, PMOS/NMOS source arrows, hidden implicit
-bulk leads, local supply symbols, junction dots, plain crossings, and no editor
-chrome.
+bulk leads, hidden bulk-only well ports, local supply symbols, junction dots,
+plain crossings, and no editor chrome. Hiding a well is presentation-only: the
+well net and every original MOS bulk terminal remain in serialized state.
 `ClassicSkin` remains a compatibility alias for the same clean symbol set.
 `DebugSkin` adds explicit crossing gaps, colors, the grid, instance names, and
 visible terminal anchors.

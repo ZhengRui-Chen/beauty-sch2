@@ -72,11 +72,16 @@ crossings remain plain line intersections without a dot or white-gap overlay.
 Crossings add aesthetic cost but are deliberately allowed for compact
 cross-coupled latch feedback. Recognized DFFs place their forward data,
 state-feedback, and complement wiring on distinct adjacent lanes, so latch
-crossings do not share the D/Q row. Aligned logic inputs and data/state nets remain
-physical wires; a non-aligned remote gate sink may use one checked label. Local
-pass-gate controls and complementary clocks may also use checked labels. MOS
-bulk pins are hidden when their connection is implicit, and supply-connected
-devices use local publication-style VDD/ground symbols.
+crossings do not share the D/Q row. Recognized parallel TG-mux banks keep each
+select inverter, complementary TG pair, and output inverter in one translated
+lane template. Repeated source inputs, remote controls, and shared conditioned
+data may use checked same-net labels; lane-local mux state and outputs remain
+physical wires. MOS bulk pins are hidden when their connection is implicit.
+The final tidy stage uses the same text geometry as the IEEE renderer and
+minimizes text/text, text/symbol, text/wire, and text/stub overlap without
+moving electrical label anchors.
+Bulk-only `VNW`/`VPW` ports remain distinct electrical nets but are omitted from
+the publication view; supply-connected devices use local VDD/ground symbols.
 The debug skin exposes the grid, device names, rotations, and every visible
 anchor:
 

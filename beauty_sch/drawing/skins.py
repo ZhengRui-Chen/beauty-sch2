@@ -17,6 +17,7 @@ from beauty_sch.drawing.ir import (
     Primitive,
     terminal_point,
 )
+from beauty_sch.drawing.presentation import net_label_layout, port_text_layout
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +35,18 @@ class SvgTransform:
             self.offset_x + point.x * self.scale,
             self.offset_y + point.y * self.scale,
         )
+
+
+def _svg_point(
+    transform: SvgTransform,
+    point: tuple[float, float],
+) -> tuple[float, float]:
+    """Transform a possibly fractional logical presentation point."""
+
+    return (
+        transform.offset_x + point[0] * transform.scale,
+        transform.offset_y + point[1] * transform.scale,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,26 +284,13 @@ class IeeeSkin:
                 elements = [element for element in elements if "<text " not in element]
             return tuple(elements)
 
-        x, y = transform.point(label.point)
-        directions = {
-            PortSide.LEFT: (-1.0, 0.0),
-            PortSide.RIGHT: (1.0, 0.0),
-            PortSide.TOP: (0.0, -1.0),
-            PortSide.BOTTOM: (0.0, 1.0),
-        }
-        dx, dy = directions[label.side]
-        stub = transform.scale * 0.22
-        end_x = x + dx * stub
-        end_y = y + dy * stub
-        text_x = end_x + dx * 3.5
-        text_y = end_y + (
-            3.5 if label.side in {PortSide.LEFT, PortSide.RIGHT} else dy * 3.0
+        layout = net_label_layout(label)
+        x, y = _svg_point(transform, layout.stub_start)
+        end_x, end_y = _svg_point(transform, layout.stub_end)
+        text_x, text_y = _svg_point(
+            transform,
+            (layout.text_x, layout.text_y),
         )
-        anchor = "middle"
-        if label.side == PortSide.LEFT:
-            anchor = "end"
-        elif label.side == PortSide.RIGHT:
-            anchor = "start"
         color = self.wire_color(role)
         return (
             f'<g id="label-{svg_id(net)}-{index}" class="net-label-group" '
@@ -299,7 +299,7 @@ class IeeeSkin:
             f'x2="{end_x:.2f}" y2="{end_y:.2f}" stroke="{color}" '
             'data-symbol-part="label-stub" />',
             f'<text class="net-label" x="{text_x:.2f}" y="{text_y:.2f}" '
-            f'text-anchor="{anchor}" fill="{color}" '
+            f'text-anchor="{layout.text_anchor}" fill="{color}" '
             f'data-symbol-part="label-text">{escape(label.text)}</text>',
             "</g>",
         )
@@ -312,29 +312,33 @@ class IeeeSkin:
     ) -> tuple[str, ...]:
         """Render a conventional signal, power, or ground port."""
 
-        x, y = transform.point(port.point)
+        layout = port_text_layout(port, role)
+        x, y = _svg_point(transform, layout.stub_start)
+        end_x, end_y = _svg_point(transform, layout.stub_end)
+        text_x, text_y = _svg_point(
+            transform,
+            (layout.text_x, layout.text_y),
+        )
         color = self.wire_color(role)
         kind = role.value.lower()
         if role == NetRole.POWER:
-            stem = transform.scale * 0.25
             wing = transform.scale * 0.12
             return (
                 f'<g id="port-{svg_id(port.net)}" data-port-kind="{kind}">',
                 f'<line class="device-line" x1="{x:.2f}" y1="{y:.2f}" '
-                f'x2="{x:.2f}" y2="{y - stem:.2f}" '
+                f'x2="{end_x:.2f}" y2="{end_y:.2f}" '
                 'data-symbol-part="supply-stem" />',
-                f'<path d="M {x - wing:.2f} {y - stem + wing:.2f} '
-                f"L {x:.2f} {y - stem:.2f} "
-                f'L {x + wing:.2f} {y - stem + wing:.2f}" '
+                f'<path d="M {end_x - wing:.2f} {end_y + wing:.2f} '
+                f"L {end_x:.2f} {end_y:.2f} "
+                f'L {end_x + wing:.2f} {end_y + wing:.2f}" '
                 f'class="device-line" data-symbol-part="supply-arrow" />',
-                f'<text class="port-label" x="{x:.2f}" '
-                f'y="{y - stem - 3.0:.2f}" text-anchor="middle">'
+                f'<text class="port-label" x="{text_x:.2f}" '
+                f'y="{text_y:.2f}" text-anchor="{layout.text_anchor}">'
                 f"{escape(port.net)}</text>",
                 "</g>",
             )
         if role == NetRole.GROUND:
-            stem = transform.scale * 0.24
-            bar_y = y + stem
+            bar_y = end_y
             widths = (
                 transform.scale * 0.27,
                 transform.scale * 0.18,
@@ -343,7 +347,7 @@ class IeeeSkin:
             elements = [
                 f'<g id="port-{svg_id(port.net)}" data-port-kind="{kind}">',
                 f'<line class="device-line" x1="{x:.2f}" y1="{y:.2f}" '
-                f'x2="{x:.2f}" y2="{bar_y:.2f}" '
+                f'x2="{end_x:.2f}" y2="{end_y:.2f}" '
                 'data-symbol-part="ground-stem" />',
             ]
             for index, half_width in enumerate(widths):
@@ -355,39 +359,23 @@ class IeeeSkin:
                 )
             elements.extend(
                 (
-                    f'<text class="port-label" x="{x + widths[0] + 4.0:.2f}" '
-                    f'y="{bar_y + 3.5:.2f}" text-anchor="start">'
+                    f'<text class="port-label" x="{text_x:.2f}" '
+                    f'y="{text_y:.2f}" text-anchor="{layout.text_anchor}">'
                     f"{escape(port.net)}</text>",
                     "</g>",
                 )
             )
             return tuple(elements)
 
-        label_offsets = {
-            PortSide.LEFT: (-4.0, 3.5, "end"),
-            PortSide.RIGHT: (4.0, 3.5, "start"),
-            PortSide.TOP: (0.0, -4.0, "middle"),
-            PortSide.BOTTOM: (0.0, 11.0, "middle"),
-        }
-        dx, dy, anchor = label_offsets[port.side]
-        direction = {
-            PortSide.LEFT: (-1.0, 0.0),
-            PortSide.RIGHT: (1.0, 0.0),
-            PortSide.TOP: (0.0, -1.0),
-            PortSide.BOTTOM: (0.0, 1.0),
-        }[port.side]
-        stub = transform.scale * 0.18
-        end_x = x + direction[0] * stub
-        end_y = y + direction[1] * stub
         return (
             f'<g id="port-{svg_id(port.net)}" data-port-kind="{kind}" '
             f'data-net="{escape(port.net)}">',
             f'<line class="device-line" x1="{x:.2f}" y1="{y:.2f}" '
             f'x2="{end_x:.2f}" y2="{end_y:.2f}" '
             'data-symbol-part="signal-pin" />',
-            f'<text class="port-label" x="{end_x + dx:.2f}" '
-            f'y="{end_y + dy:.2f}" '
-            f'text-anchor="{anchor}" fill="{color}" '
+            f'<text class="port-label" x="{text_x:.2f}" '
+            f'y="{text_y:.2f}" '
+            f'text-anchor="{layout.text_anchor}" fill="{color}" '
             f'data-symbol-part="port-label">{escape(port.net)}</text>',
             "</g>",
         )

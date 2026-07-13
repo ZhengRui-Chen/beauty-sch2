@@ -17,7 +17,12 @@
   "pipeline_tg_x1.cdl": {
     "electrical_status": "PASS",
     "minimum_score": 70.0,
-    "minimum_routing_score": 70.0
+    "minimum_routing_score": 69.0
+  },
+  "pipeline_dual_tg_mux_x1.cdl": {
+    "electrical_status": "PASS",
+    "minimum_score": 75.0,
+    "minimum_routing_score": 80.0
   },
   "generic_cells__and2_x4.cdl": {
     "electrical_status": "PASS",

@@ -26,6 +26,7 @@ from beauty_sch.drawing import (
     SvgRenderer,
     SvgTransform,
     WirePath,
+    presentation_conflicts,
     state_from_dict,
     state_to_dict,
     terminal_point,
@@ -209,6 +210,35 @@ def test_label_hidden_terminal_and_rotation_json_round_trip() -> None:
     assert restored == state
     assert restored.routes[0].labels[0].side == PortSide.TOP
     assert restored.routes[0].hidden_terminals == ("M1.b",)
+
+
+def test_presentation_conflicts_cover_text_symbol_wire_and_stub_geometry() -> None:
+    state = SchematicState(
+        problem=_problem(),
+        stage=DrawingStage.TIDY,
+        algorithm="collision-matrix",
+        placements=(DevicePlacement("M1", GridPoint(5, 5)),),
+        routes=(
+            NetRoute(
+                net="N1",
+                paths=(WirePath((GridPoint(5, 5), GridPoint(9, 5))),),
+                labels=(NetLabel(GridPoint(5, 5), "N1_LONG", PortSide.RIGHT),),
+            ),
+            NetRoute(
+                net="N2",
+                paths=(),
+                labels=(NetLabel(GridPoint(6, 5), "N2", PortSide.BOTTOM),),
+            ),
+        ),
+    )
+
+    report = presentation_conflicts(state)
+
+    assert report.text_text == 1
+    assert report.text_symbol == 1
+    assert report.text_wire == 1
+    assert report.text_stub == 1
+    assert report.total == 4
 
 
 def test_publication_svg_leaves_different_net_crossing_as_plain_wires() -> None:

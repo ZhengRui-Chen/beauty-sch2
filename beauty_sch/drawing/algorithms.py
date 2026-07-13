@@ -38,6 +38,7 @@ from beauty_sch.drawing.ir import (
     route_pin_points,
     terminal_point,
 )
+from beauty_sch.drawing.presentation import presentation_conflicts
 from beauty_sch.drawing.problem import (
     can_hide_bulk_net,
     can_hide_bulk_terminal,
@@ -106,6 +107,24 @@ class ConnectivityPartitioner:
                 ports=(),
                 routes=(),
             ).with_annotation("partition_style", "master-slave-dff")
+            context.emit(
+                stage=DrawingStage.PARTITION,
+                algorithm=self.name,
+                iteration=0,
+                state=result,
+            )
+            return result
+        semantic = _semantic_tg_mux_partitions(state, context.rules)
+        if semantic is not None:
+            result = replace(
+                state,
+                stage=DrawingStage.PARTITION,
+                algorithm=self.name,
+                partitions=semantic,
+                placements=(),
+                ports=(),
+                routes=(),
+            ).with_annotation("partition_style", "parallel-tg-mux")
             context.emit(
                 stage=DrawingStage.PARTITION,
                 algorithm=self.name,
@@ -339,6 +358,28 @@ class TopologyPlacer:
             ports=ports,
             routes=(),
         ).with_annotation("placement_style", presentation)
+        if presentation == "compound-motifs":
+            mux_bank = _tg_mux_bank_motif(state)
+            if mux_bank is not None:
+                mux_template = _place_tg_mux_bank(mux_bank, context.rules)
+                if mux_template == placements:
+                    source_inputs = tuple(
+                        net
+                        for net in state.problem.ports
+                        if any(net in source.inputs for source in mux_bank.data_sources)
+                    )
+                    result = result.with_annotation(
+                        "placement_template",
+                        "tg-mux-bank",
+                    ).with_annotation(
+                        "mux_shared_data_nets",
+                        "|".join(mux_bank.lanes[0].data_key),
+                    )
+                    if source_inputs:
+                        result = result.with_annotation(
+                            "mux_source_input_nets",
+                            "|".join(source_inputs),
+                        )
         context.emit(
             stage=DrawingStage.PLACE,
             algorithm=self.name,
@@ -473,6 +514,9 @@ class AStarRouter:
             for _label, point in route_pin_points(state, terminal_net.name):
                 terminal_owners[point].add(terminal_net.name)
         completed: dict[str, NetRoute] = {}
+        allow_bulk_only_well = context.rules.enables(
+            DrawingRuleId.BULK_ONLY_WELL_HIDDEN
+        )
 
         rail_nets = [
             net
@@ -484,11 +528,16 @@ class AStarRouter:
                 state,
                 net.name,
                 hide_bulk=self.hide_bulk,
+                allow_bulk_only_well=allow_bulk_only_well,
             )
             if (
                 self.use_net_labels
                 and context.rules.enables(DrawingRuleId.LOCAL_SUPPLY_SYMBOLS)
-                and can_hide_bulk_net(state.problem, net.name)
+                and can_hide_bulk_net(
+                    state.problem,
+                    net.name,
+                    allow_bulk_only_well=allow_bulk_only_well,
+                )
             ):
                 local_pins = tuple(
                     (terminal, point)
@@ -563,6 +612,7 @@ class AStarRouter:
 
         routing_rule_plans = _inverter_center_tap_rule_plans(state, context.rules)
         routing_rule_plans.update(_dff_routing_rule_plans(state, context.rules))
+        routing_rule_plans.update(_tg_mux_routing_rule_plans(state, context.rules))
         signals = [net for net in state.problem.nets if net.role == NetRole.SIGNAL]
         signals.sort(
             key=lambda net: (-len(route_pin_points(state, net.name)), net.name)
@@ -572,9 +622,10 @@ class AStarRouter:
                 state,
                 net.name,
                 hide_bulk=self.hide_bulk,
+                allow_bulk_only_well=allow_bulk_only_well,
             )
             rule_plan = routing_rule_plans.get(net.name)
-            resolved_label_pins: tuple[tuple[str, GridPoint], ...] = ()
+            resolved_label_pins: tuple[_PlannedLabel, ...] = ()
             seed_paths: tuple[WirePath, ...] = ()
             if rule_plan is not None:
                 if rule_plan.wired_terminals is not None:
@@ -618,18 +669,23 @@ class AStarRouter:
             elif self.use_net_labels:
                 hybrid = _hybrid_gate_label_pins(state, net.name, pins)
                 if hybrid is not None:
-                    pins, resolved_label_pins = hybrid
+                    pins, hybrid_label_pins = hybrid
+                    resolved_label_pins = tuple(
+                        _PlannedLabel(terminal=terminal, point=point)
+                        for terminal, point in hybrid_label_pins
+                    )
             if len(pins) < 2 and not seed_paths:
                 completed[net.name] = NetRoute(
                     net=net.name,
                     paths=(),
                     labels=tuple(
                         NetLabel(
-                            point=point,
+                            point=label.point,
                             text=net.name,
-                            side=_label_side(state, terminal, point),
+                            side=label.side
+                            or _label_side(state, label.terminal, label.point),
                         )
-                        for terminal, point in resolved_label_pins
+                        for label in resolved_label_pins
                     ),
                     hidden_terminals=hidden,
                 )
@@ -697,11 +753,12 @@ class AStarRouter:
                 unrouted_terminals=tuple(sorted(unrouted)),
                 labels=tuple(
                     NetLabel(
-                        point=point,
+                        point=label.point,
                         text=net.name,
-                        side=_label_side(state, terminal, point),
+                        side=label.side
+                        or _label_side(state, label.terminal, label.point),
                     )
-                    for terminal, point in resolved_label_pins
+                    for label in resolved_label_pins
                 ),
                 hidden_terminals=hidden,
             )
@@ -770,17 +827,105 @@ class OrthogonalTidier:
             algorithm=self.name,
             routes=tuple(routes),
         )
-        before = score_tidy(state, context.cost_model)
-        after = score_tidy(proposal, context.cost_model)
+        tidy_iterations = 0
+        if context.rules.enables(DrawingRuleId.TEXT_GRAPHICS_CLEARANCE):
+            proposal, tidy_iterations = _resolve_text_collisions(
+                proposal,
+                context=context,
+            )
+        before = score_tidy(state, context.cost_model, context.rules)
+        after = score_tidy(proposal, context.cost_model, context.rules)
         if not set(after.hard_violations).issubset(before.hard_violations):
             proposal = replace(state, stage=DrawingStage.TIDY, algorithm=self.name)
         context.emit(
             stage=DrawingStage.TIDY,
             algorithm=self.name,
-            iteration=0,
+            iteration=tidy_iterations,
             state=proposal,
         )
         return proposal
+
+
+def _resolve_text_collisions(
+    state: SchematicState,
+    *,
+    context: StageContext,
+) -> tuple[SchematicState, int]:
+    """Choose label directions that strictly improve presentation clearance."""
+
+    working = state
+    report = presentation_conflicts(working)
+    iteration = 0
+    if report.total == 0:
+        return working, iteration
+    side_order = (
+        PortSide.LEFT,
+        PortSide.RIGHT,
+        PortSide.TOP,
+        PortSide.BOTTOM,
+    )
+    for _pass_index in range(4):
+        changed = False
+        for route_index, route in enumerate(working.routes):
+            try:
+                role = working.problem.net(route.net).role
+            except KeyError:
+                role = NetRole.SIGNAL
+            if role != NetRole.SIGNAL:
+                continue
+            for label_index, label in enumerate(route.labels):
+                best_state = working
+                best_report = report
+                for side in (
+                    label.side,
+                    *(item for item in side_order if item != label.side),
+                ):
+                    if side == label.side:
+                        continue
+                    candidate = _replace_label_side(
+                        working,
+                        route_index=route_index,
+                        label_index=label_index,
+                        side=side,
+                    )
+                    candidate_report = presentation_conflicts(candidate)
+                    if candidate_report.selection_key < best_report.selection_key:
+                        best_state = candidate
+                        best_report = candidate_report
+                if best_state is working:
+                    continue
+                working = best_state
+                report = best_report
+                changed = True
+                iteration += 1
+                context.emit(
+                    stage=DrawingStage.TIDY,
+                    algorithm=working.algorithm,
+                    iteration=iteration,
+                    state=working,
+                )
+                if report.total == 0:
+                    return working, iteration
+        if not changed:
+            break
+    return working, iteration
+
+
+def _replace_label_side(
+    state: SchematicState,
+    *,
+    route_index: int,
+    label_index: int,
+    side: PortSide,
+) -> SchematicState:
+    """Return one state with only one net-label presentation side changed."""
+
+    routes = list(state.routes)
+    route = routes[route_index]
+    labels = list(route.labels)
+    labels[label_index] = replace(labels[label_index], side=side)
+    routes[route_index] = replace(route, labels=tuple(labels))
+    return replace(state, routes=tuple(routes))
 
 
 def _primitive_order_key(
@@ -960,53 +1105,79 @@ def _apply_structural_port_rules(
     ports: tuple[PortPlacement, ...],
     rules: DrawingRuleSet,
 ) -> tuple[PortPlacement, ...]:
-    """Place DFF data and clock ports beside their own semantic blocks."""
+    """Place semantic data/control ports beside their owning circuit blocks."""
 
-    if not rules.enables(DrawingRuleId.MASTER_SLAVE_LATCH_TOPOLOGY):
-        return ports
     placed = replace(state, placements=placements, ports=ports)
-    dff = _master_slave_dff_motif(placed)
-    if dff is None:
-        return ports
+    if rules.enables(DrawingRuleId.MASTER_SLAVE_LATCH_TOPOLOGY):
+        dff = _master_slave_dff_motif(placed)
+        if dff is not None:
+            data_net = next(
+                net for net in dff.input_gate.endpoints if net != dff.master.state
+            )
+            data_anchor = _pin_center(
+                _tg_endpoint_pins(placed, dff.input_gate, data_net),
+                rules.geometry.data_axis,
+            )
+            data_y = (
+                rules.geometry.data_axis - 1
+                if rules.enables(DrawingRuleId.SEPARATE_DATA_FEEDBACK_LANES)
+                else data_anchor.y
+            )
+            clock_net = dff.clock_inverter.inputs[0]
+            clock_anchor = _pin_center(
+                _motif_gate_pins(placed, dff.clock_inverter),
+                rules.geometry.data_axis,
+            )
+            output_net = dff.slave.state
+            output_device_anchor = _pin_center(
+                _motif_output_pins(placed, dff.slave.feedback),
+                rules.geometry.data_axis,
+            )
+            replacements = {
+                data_net: replace(
+                    placed.port(data_net),
+                    point=GridPoint(data_anchor.x - 2, data_y),
+                    side=PortSide.LEFT,
+                ),
+                clock_net: replace(
+                    placed.port(clock_net),
+                    point=GridPoint(clock_anchor.x - 2, clock_anchor.y),
+                    side=PortSide.LEFT,
+                ),
+                output_net: replace(
+                    placed.port(output_net),
+                    point=GridPoint(output_device_anchor.x + 2, data_y),
+                    side=PortSide.RIGHT,
+                ),
+            }
+            return tuple(replacements.get(port.net, port) for port in ports)
 
-    data_net = next(net for net in dff.input_gate.endpoints if net != dff.master.state)
-    data_anchor = _pin_center(
-        _tg_endpoint_pins(placed, dff.input_gate, data_net),
-        rules.geometry.data_axis,
-    )
-    data_y = (
-        rules.geometry.data_axis - 1
-        if rules.enables(DrawingRuleId.SEPARATE_DATA_FEEDBACK_LANES)
-        else data_anchor.y
-    )
-    clock_net = dff.clock_inverter.inputs[0]
-    clock_anchor = _pin_center(
-        _motif_gate_pins(placed, dff.clock_inverter),
-        rules.geometry.data_axis,
-    )
-    output_net = dff.slave.state
-    output_device_anchor = _pin_center(
-        _motif_output_pins(placed, dff.slave.feedback),
-        rules.geometry.data_axis,
-    )
-    replacements = {
-        data_net: replace(
-            placed.port(data_net),
-            point=GridPoint(data_anchor.x - 2, data_y),
+    if not rules.enables(DrawingRuleId.COMPLEMENTARY_TG_MUX_TOPOLOGY):
+        return ports
+    bank = _tg_mux_bank_motif(placed)
+    if bank is None:
+        return ports
+    mux_replacements: dict[str, PortPlacement] = {}
+    for lane in bank.lanes:
+        select_anchor = _pin_center(
+            _motif_gate_pins(placed, lane.select_inverter),
+            rules.geometry.data_axis,
+        )
+        output_anchor = _pin_center(
+            _motif_output_pins(placed, lane.output_inverter),
+            rules.geometry.data_axis,
+        )
+        mux_replacements[lane.select] = replace(
+            placed.port(lane.select),
+            point=GridPoint(select_anchor.x - 1, select_anchor.y),
             side=PortSide.LEFT,
-        ),
-        clock_net: replace(
-            placed.port(clock_net),
-            point=GridPoint(clock_anchor.x - 2, clock_anchor.y),
-            side=PortSide.LEFT,
-        ),
-        output_net: replace(
-            placed.port(output_net),
-            point=GridPoint(output_device_anchor.x + 2, data_y),
+        )
+        mux_replacements[lane.output] = replace(
+            placed.port(lane.output),
+            point=GridPoint(output_anchor.x + 3, output_anchor.y),
             side=PortSide.RIGHT,
-        ),
-    }
-    return tuple(replacements.get(port.net, port) for port in ports)
+        )
+    return tuple(mux_replacements.get(port.net, port) for port in ports)
 
 
 def _supply_port_x(
@@ -1110,11 +1281,81 @@ class _MasterSlaveDffPlacementMotif:
 
 
 @dataclass(frozen=True, slots=True)
+class _TgMuxLanePlacementMotif:
+    """One inverter-controlled 2:1 transmission-gate mux and output stage."""
+
+    select: str
+    select_bar: str
+    data_when_low: str
+    data_when_high: str
+    mux_output: str
+    output: str
+    select_inverter: _StaticPlacementMotif
+    low_gate: _TransmissionGatePlacementMotif
+    high_gate: _TransmissionGatePlacementMotif
+    output_inverter: _StaticPlacementMotif
+
+    @property
+    def data_nets(self) -> frozenset[str]:
+        """Return the two unordered mux data sources."""
+
+        return frozenset((self.data_when_low, self.data_when_high))
+
+    @property
+    def data_key(self) -> tuple[str, str]:
+        """Return the data sources in select-low/select-high order."""
+
+        return (self.data_when_low, self.data_when_high)
+
+    @property
+    def devices(self) -> frozenset[str]:
+        """Return primitive names owned by this complete mux lane."""
+
+        return (
+            self.select_inverter.devices
+            | self.low_gate.devices
+            | self.high_gate.devices
+            | self.output_inverter.devices
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _TgMuxBankPlacementMotif:
+    """Parallel mux lanes sharing the same two conditioned data sources."""
+
+    data_sources: tuple[_StaticPlacementMotif, ...]
+    lanes: tuple[_TgMuxLanePlacementMotif, ...]
+
+    @property
+    def data_nets(self) -> frozenset[str]:
+        """Return the data-source nets shared by every lane."""
+
+        return self.lanes[0].data_nets
+
+    @property
+    def devices(self) -> frozenset[str]:
+        """Return every primitive owned by the bank."""
+
+        return frozenset(
+            device for motif in self.data_sources for device in motif.devices
+        ) | frozenset(device for lane in self.lanes for device in lane.devices)
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedLabel:
+    """A local label anchor with an optional semantic outward direction."""
+
+    terminal: str
+    point: GridPoint
+    side: PortSide | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _NetRoutingRulePlan:
     """Resolved physical/label presentation and seed geometry for one net."""
 
     wired_terminals: frozenset[str] | None = None
-    labelled_pins: tuple[tuple[str, GridPoint], ...] = ()
+    labelled_pins: tuple[_PlannedLabel, ...] = ()
     seed_paths: tuple[WirePath, ...] = ()
 
 
@@ -1147,6 +1388,35 @@ def _semantic_dff_partitions(
     )
     return tuple(
         Partition(name=name, members=tuple(sorted(members))) for name, members in groups
+    )
+
+
+def _semantic_tg_mux_partitions(
+    state: SchematicState,
+    rules: DrawingRuleSet,
+) -> tuple[Partition, ...] | None:
+    """Keep shared data logic and each complete mux lane atomic."""
+
+    if not rules.enables(DrawingRuleId.COMPLEMENTARY_TG_MUX_TOPOLOGY):
+        return None
+    bank = _tg_mux_bank_motif(state)
+    if bank is None:
+        return None
+    groups: list[tuple[str, frozenset[str]]] = [
+        (
+            "shared_data_logic",
+            frozenset(
+                device for source in bank.data_sources for device in source.devices
+            ),
+        )
+    ]
+    groups.extend(
+        (f"mux_lane_{index}", lane.devices) for index, lane in enumerate(bank.lanes)
+    )
+    return tuple(
+        Partition(name=name, members=tuple(sorted(members)))
+        for name, members in groups
+        if members
     )
 
 
@@ -1187,6 +1457,16 @@ def _compound_motif_placements(
     )
     if dff is not None:
         return _place_master_slave_dff(dff, rules)
+
+    mux_bank = _find_tg_mux_bank_placement_motif(
+        state,
+        tuple(motif for motif in motifs if isinstance(motif, _StaticPlacementMotif)),
+        transmission_gates,
+    )
+    if mux_bank is not None and rules.enables(DrawingRuleId.SYMMETRIC_TG_MUX_LANES):
+        mux_placements = _place_tg_mux_bank(mux_bank, rules)
+        if mux_placements is not None:
+            return mux_placements
 
     net_depths = _compound_net_depths(state, tuple(motifs))
     ordered = sorted(
@@ -1269,6 +1549,26 @@ def _find_transmission_gate_placement_motifs(
     return tuple(motifs)
 
 
+def _active_rail_nets(
+    state: SchematicState,
+    role: NetRole,
+) -> tuple[str, ...]:
+    """Return role-matched rails that touch MOS source/drain terminals."""
+
+    return tuple(
+        net.name
+        for net in state.problem.nets
+        if net.role == role
+        and any(
+            primitive.kind in {DeviceKind.PMOS, DeviceKind.NMOS}
+            and pin.net == net.name
+            and pin.terminal in {"d", "s"}
+            for primitive in state.problem.primitives
+            for pin in primitive.pins
+        )
+    )
+
+
 def _find_static_placement_motifs(
     state: SchematicState,
     *,
@@ -1276,12 +1576,8 @@ def _find_static_placement_motifs(
 ) -> tuple[_StaticPlacementMotif, ...]:
     """Recognize complementary pull-up/pull-down networks by output net."""
 
-    power_nets = tuple(
-        net.name for net in state.problem.nets if net.role == NetRole.POWER
-    )
-    ground_nets = tuple(
-        net.name for net in state.problem.nets if net.role == NetRole.GROUND
-    )
+    power_nets = _active_rail_nets(state, NetRole.POWER)
+    ground_nets = _active_rail_nets(state, NetRole.GROUND)
     if len(power_nets) != 1 or len(ground_nets) != 1:
         return ()
     pmos = tuple(
@@ -1447,6 +1743,347 @@ def _find_master_slave_dff_placement_motif(
                 ),
             )
     return None
+
+
+def _find_tg_mux_bank_placement_motif(
+    state: SchematicState,
+    static_motifs: tuple[_StaticPlacementMotif, ...],
+    transmission_gates: tuple[_TransmissionGatePlacementMotif, ...],
+) -> _TgMuxBankPlacementMotif | None:
+    """Recognize one or more 2:1 TG mux lanes by topology alone."""
+
+    inverters = tuple(
+        motif
+        for motif in static_motifs
+        if len(motif.inputs) == 1
+        and len(motif.p_order) == 1
+        and len(motif.n_order) == 1
+    )
+    inverter_relations = {(motif.inputs[0], motif.output): motif for motif in inverters}
+    static_flow: nx.DiGraph[str] = nx.DiGraph()
+    for motif in static_motifs:
+        static_flow.add_edges_from(
+            (input_net, motif.output) for input_net in motif.inputs
+        )
+    lane_by_devices: dict[frozenset[str], _TgMuxLanePlacementMotif] = {}
+    for first_gate, second_gate in itertools.combinations(transmission_gates, 2):
+        shared_endpoints = set(first_gate.endpoints) & set(second_gate.endpoints)
+        if len(shared_endpoints) != 1:
+            continue
+        mux_output = next(iter(shared_endpoints))
+        first_data = next(iter(set(first_gate.endpoints) - {mux_output}))
+        second_data = next(iter(set(second_gate.endpoints) - {mux_output}))
+        if first_data == second_data:
+            continue
+
+        first_p_gate = first_gate.pmos.net_for("g")
+        first_n_gate = first_gate.nmos.net_for("g")
+        second_p_gate = second_gate.pmos.net_for("g")
+        second_n_gate = second_gate.nmos.net_for("g")
+        if (
+            first_p_gate != second_n_gate
+            or first_n_gate != second_p_gate
+            or first_p_gate == first_n_gate
+        ):
+            continue
+        phase_nets = frozenset((first_p_gate, first_n_gate))
+        select_inverters = tuple(
+            motif
+            for motif in inverters
+            if frozenset((motif.inputs[0], motif.output)) == phase_nets
+            and state.problem.net(motif.inputs[0]).is_port
+            and not state.problem.net(motif.output).is_port
+        )
+        if len(select_inverters) != 1:
+            continue
+        select_inverter = select_inverters[0]
+        select = select_inverter.inputs[0]
+        select_bar = select_inverter.output
+        if (
+            first_gate.nmos.net_for("g") == select
+            and first_gate.pmos.net_for("g") == select_bar
+        ):
+            high_gate, data_when_high = first_gate, first_data
+            low_gate, data_when_low = second_gate, second_data
+        elif (
+            second_gate.nmos.net_for("g") == select
+            and second_gate.pmos.net_for("g") == select_bar
+        ):
+            high_gate, data_when_high = second_gate, second_data
+            low_gate, data_when_low = first_gate, first_data
+        else:
+            continue
+
+        output_inverters = tuple(
+            motif
+            for motif in inverters
+            if motif.inputs == (mux_output,)
+            and state.problem.net(motif.output).is_port
+            and (motif.output, mux_output) not in inverter_relations
+            and not nx.has_path(static_flow, motif.output, mux_output)
+        )
+        if len(output_inverters) != 1:
+            continue
+        output_inverter = output_inverters[0]
+        lane = _TgMuxLanePlacementMotif(
+            select=select,
+            select_bar=select_bar,
+            data_when_low=data_when_low,
+            data_when_high=data_when_high,
+            mux_output=mux_output,
+            output=output_inverter.output,
+            select_inverter=select_inverter,
+            low_gate=low_gate,
+            high_gate=high_gate,
+            output_inverter=output_inverter,
+        )
+        if len(lane.devices) == 8:
+            lane_by_devices[lane.devices] = lane
+
+    lane_groups: dict[tuple[str, str], list[_TgMuxLanePlacementMotif]] = defaultdict(
+        list
+    )
+    for lane in lane_by_devices.values():
+        lane_groups[lane.data_key].append(lane)
+    expected_devices = {primitive.name for primitive in state.problem.primitives}
+    banks: list[_TgMuxBankPlacementMotif] = []
+    for data_key, candidates in lane_groups.items():
+        lanes = tuple(
+            sorted(
+                candidates,
+                key=lambda lane: (
+                    state.problem.ports.index(lane.output),
+                    lane.output,
+                ),
+            )
+        )
+        lane_devices: set[str] = set()
+        overlapping_lanes = False
+        for lane in lanes:
+            if not lane.devices.isdisjoint(lane_devices):
+                overlapping_lanes = True
+                break
+            lane_devices.update(lane.devices)
+        if overlapping_lanes:
+            continue
+
+        available_sources = tuple(
+            motif for motif in static_motifs if motif.devices.isdisjoint(lane_devices)
+        )
+        source_by_output: dict[str, list[_StaticPlacementMotif]] = defaultdict(list)
+        for motif in available_sources:
+            source_by_output[motif.output].append(motif)
+        required_nets = list(data_key)
+        data_sources: list[_StaticPlacementMotif] = []
+        seen_source_outputs: set[str] = set()
+        valid_sources = True
+        while required_nets:
+            net = required_nets.pop()
+            if net in seen_source_outputs or state.problem.net(net).is_port:
+                continue
+            producers = source_by_output.get(net, [])
+            if len(producers) != 1:
+                valid_sources = False
+                break
+            producer = producers[0]
+            data_sources.append(producer)
+            seen_source_outputs.add(net)
+            required_nets.extend(producer.inputs)
+        if not valid_sources:
+            continue
+        bank = _TgMuxBankPlacementMotif(
+            data_sources=tuple(
+                sorted(
+                    data_sources, key=lambda motif: (motif.output, min(motif.devices))
+                )
+            ),
+            lanes=lanes,
+        )
+        if bank.devices == expected_devices:
+            banks.append(bank)
+
+    if not banks:
+        return None
+    return min(
+        banks,
+        key=lambda bank: (
+            -len(bank.lanes),
+            tuple(lane.output for lane in bank.lanes),
+        ),
+    )
+
+
+def _place_tg_mux_bank(
+    bank: _TgMuxBankPlacementMotif,
+    rules: DrawingRuleSet,
+) -> tuple[DevicePlacement, ...] | None:
+    """Place a shared data core beside translated selector-lane templates."""
+
+    geometry = rules.geometry
+    data_when_low, data_when_high = bank.lanes[0].data_key
+    source_chains = _tg_mux_source_chains(bank)
+    if source_chains is None:
+        return None
+
+    lane_stride = max(15, geometry.n_row - geometry.p_row + 11)
+    source_x = 5
+    source_stage_pitch = max(6, geometry.motif_pitch + 2)
+    source_depth = max((len(chain) for chain in source_chains), default=0)
+    select_x = source_x + source_depth * source_stage_pitch + 3
+    tg_x = select_x + geometry.motif_pitch + 1
+    output_x = tg_x + geometry.motif_pitch + 1
+    placements: list[DevicePlacement] = []
+
+    high_p_row = max(1, geometry.p_row - 2)
+    high_geometry = replace(
+        geometry,
+        parallel_pitch=max(3, geometry.parallel_pitch - 1),
+        p_row=high_p_row,
+        data_axis=high_p_row + 2,
+        n_row=high_p_row + 3,
+    )
+    low_p_row = geometry.n_row + 6 + lane_stride * max(0, len(bank.lanes) - 2)
+    low_geometry = replace(
+        geometry,
+        parallel_pitch=max(3, geometry.parallel_pitch - 1),
+        p_row=low_p_row,
+        data_axis=low_p_row + 4,
+        n_row=low_p_row + 7,
+    )
+    chain_by_data = dict(
+        zip((data_when_low, data_when_high), source_chains, strict=True)
+    )
+    for data_net, source_geometry in (
+        (data_when_high, high_geometry),
+        (data_when_low, low_geometry),
+    ):
+        for stage_index, source in enumerate(chain_by_data[data_net]):
+            source_placements, _width = _place_static_motif(
+                source,
+                x_cursor=source_x + source_stage_pitch * stage_index,
+                geometry=source_geometry,
+            )
+            placements.extend(source_placements)
+
+    for index, lane in enumerate(bank.lanes):
+        y_offset = lane_stride * index
+        lane_geometry = replace(
+            geometry,
+            p_row=geometry.p_row + y_offset,
+            data_axis=geometry.data_axis + y_offset,
+            n_row=geometry.n_row + y_offset,
+        )
+        select_placements, _width = _place_static_motif(
+            lane.select_inverter,
+            x_cursor=select_x,
+            geometry=lane_geometry,
+        )
+        output_placements, _width = _place_static_motif(
+            lane.output_inverter,
+            x_cursor=output_x,
+            geometry=lane_geometry,
+        )
+        placements.extend((*select_placements, *output_placements))
+        placements.extend(
+            _place_tg_pair_at(
+                lane.high_gate,
+                x=tg_x,
+                p_y=lane_geometry.p_row - 3,
+                n_y=lane_geometry.p_row,
+                left_net=lane.data_when_high,
+                rules=rules,
+            )
+        )
+        placements.extend(
+            _place_tg_pair_at(
+                lane.low_gate,
+                x=tg_x,
+                p_y=lane_geometry.n_row + 1,
+                n_y=lane_geometry.n_row + 4,
+                left_net=lane.data_when_low,
+                rules=rules,
+            )
+        )
+
+    return tuple(sorted(placements, key=lambda placement: placement.device))
+
+
+def _tg_mux_source_chains(
+    bank: _TgMuxBankPlacementMotif,
+) -> (
+    tuple[
+        tuple[_StaticPlacementMotif, ...],
+        tuple[_StaticPlacementMotif, ...],
+    ]
+    | None
+):
+    """Return disjoint upstream-to-downstream chains for both mux data nets."""
+
+    source_by_output = {source.output: source for source in bank.data_sources}
+    chains: list[tuple[_StaticPlacementMotif, ...]] = []
+    used_devices: set[str] = set()
+    for data_net in bank.lanes[0].data_key:
+        downstream_first: list[_StaticPlacementMotif] = []
+        current = data_net
+        seen_outputs: set[str] = set()
+        while current in source_by_output:
+            if current in seen_outputs:
+                return None
+            seen_outputs.add(current)
+            source = source_by_output[current]
+            if not source.devices.isdisjoint(used_devices):
+                return None
+            downstream_first.append(source)
+            upstream = tuple(
+                input_net
+                for input_net in source.inputs
+                if input_net in source_by_output
+            )
+            if len(upstream) > 1:
+                return None
+            if not upstream:
+                break
+            current = upstream[0]
+        chain = tuple(reversed(downstream_first))
+        used_devices.update(device for source in chain for device in source.devices)
+        chains.append(chain)
+    expected_devices = {
+        device for source in bank.data_sources for device in source.devices
+    }
+    if used_devices != expected_devices:
+        return None
+    return chains[0], chains[1]
+
+
+def _place_tg_pair_at(
+    motif: _TransmissionGatePlacementMotif,
+    *,
+    x: int,
+    p_y: int,
+    n_y: int,
+    left_net: str,
+    rules: DrawingRuleSet,
+) -> tuple[DevicePlacement, DevicePlacement]:
+    """Place one horizontal TG pair at explicit symmetric row coordinates."""
+
+    p_orientation, n_orientation = _transmission_gate_orientations(
+        motif.pmos,
+        motif.nmos,
+        left_net,
+        mirrored=rules.enables(DrawingRuleId.COMPLEMENTARY_TG_MIRROR),
+    )
+    return (
+        DevicePlacement(
+            device=motif.pmos.name,
+            center=GridPoint(x, p_y),
+            orientation=p_orientation,
+        ),
+        DevicePlacement(
+            device=motif.nmos.name,
+            center=GridPoint(x, n_y),
+            orientation=n_orientation,
+        ),
+    )
 
 
 def _place_master_slave_dff(
@@ -1710,12 +2347,8 @@ def _static_cmos_placements(
         for primitive in state.problem.primitives
         if primitive.kind == DeviceKind.NMOS
     )
-    power_nets = tuple(
-        net.name for net in state.problem.nets if net.role == NetRole.POWER
-    )
-    ground_nets = tuple(
-        net.name for net in state.problem.nets if net.role == NetRole.GROUND
-    )
+    power_nets = _active_rail_nets(state, NetRole.POWER)
+    ground_nets = _active_rail_nets(state, NetRole.GROUND)
     output_nets = tuple(
         net.name
         for net in state.problem.nets
@@ -1956,6 +2589,23 @@ def _master_slave_dff_motif(
     )
 
 
+def _tg_mux_bank_motif(
+    state: SchematicState,
+) -> _TgMuxBankPlacementMotif | None:
+    """Return the high-level parallel TG-mux bank recognized from topology."""
+
+    transmission_gates = _find_transmission_gate_placement_motifs(state)
+    excluded = frozenset(
+        device for motif in transmission_gates for device in motif.devices
+    )
+    static_motifs = _find_static_placement_motifs(state, excluded=excluded)
+    return _find_tg_mux_bank_placement_motif(
+        state,
+        static_motifs,
+        transmission_gates,
+    )
+
+
 def _inverter_center_tap_rule_plans(
     state: SchematicState,
     rules: DrawingRuleSet,
@@ -2184,20 +2834,296 @@ def _dff_routing_rule_plans(
                 *(label for label, _point in clock_gate),
             )
         ),
-        labelled_pins=(clock_port, input_clock_pin, transfer_clock_pin),
+        labelled_pins=(
+            _PlannedLabel(
+                terminal=clock_port[0],
+                point=clock_port[1],
+                side=state.port(clock_input).side,
+            ),
+            _PlannedLabel(
+                terminal=input_clock_pin[0],
+                point=input_clock_pin[1],
+            ),
+            _PlannedLabel(
+                terminal=transfer_clock_pin[0],
+                point=transfer_clock_pin[1],
+            ),
+        ),
         seed_paths=tuple(clock_paths),
     )
     clock_center = _pin_center(clock_driver, geometry.data_axis)
     plans[clock_output] = _NetRoutingRulePlan(
         wired_terminals=frozenset(label for label, _point in clock_driver),
         labelled_pins=(
-            (f"virtual:{clock_output}", clock_center),
-            input_complement_pin,
-            transfer_complement_pin,
+            _PlannedLabel(
+                terminal=f"virtual:{clock_output}",
+                point=clock_center,
+                side=PortSide.RIGHT,
+            ),
+            _PlannedLabel(
+                terminal=input_complement_pin[0],
+                point=input_complement_pin[1],
+            ),
+            _PlannedLabel(
+                terminal=transfer_complement_pin[0],
+                point=transfer_complement_pin[1],
+            ),
         ),
         seed_paths=_bus_paths(clock_driver),
     )
     return plans
+
+
+def _tg_mux_routing_rule_plans(
+    state: SchematicState,
+    rules: DrawingRuleSet,
+) -> dict[str, _NetRoutingRulePlan]:
+    """Build compact local routes and checked labels for a TG-mux bank."""
+
+    if (
+        not rules.enables(DrawingRuleId.COMPLEMENTARY_TG_MUX_TOPOLOGY)
+        or dict(state.annotations).get("placement_template") != "tg-mux-bank"
+    ):
+        return {}
+    bank = _tg_mux_bank_motif(state)
+    if bank is None:
+        return {}
+
+    plans: dict[str, _NetRoutingRulePlan] = {}
+    source_by_output = {source.output: source for source in bank.data_sources}
+    source_chains = _tg_mux_source_chains(bank)
+    if source_chains is None:
+        return {}
+    for chain in source_chains:
+        for producer, consumer in itertools.pairwise(chain):
+            intermediate_net = producer.output
+            output_pins = _motif_output_pins(state, producer)
+            input_pins = _motif_input_pins(state, consumer, intermediate_net)
+            if not output_pins or not input_pins:
+                continue
+            try:
+                output_paths, output_anchor, _terminal = _local_output_tree(output_pins)
+                input_paths = _bus_paths(input_pins)
+                input_center = _pin_center(input_pins, rules.geometry.data_axis)
+            except ValueError:
+                continue
+            connector: tuple[WirePath, ...] = ()
+            if output_anchor != input_center:
+                connector = (
+                    _path_through(
+                        output_anchor,
+                        GridPoint(input_center.x, output_anchor.y),
+                        input_center,
+                    ),
+                )
+            plans[intermediate_net] = _NetRoutingRulePlan(
+                seed_paths=(*output_paths, *input_paths, *connector)
+            )
+    if rules.enables(DrawingRuleId.MUX_SOURCE_INPUT_LABELS):
+        source_inputs = tuple(
+            net
+            for net in state.problem.ports
+            if any(net in source.inputs for source in bank.data_sources)
+        )
+        source_devices = frozenset(
+            device for source in bank.data_sources for device in source.devices
+        )
+        for input_net in source_inputs:
+            gate_pins = tuple(
+                _primitive_pin(state, primitive, "g")
+                for primitive in state.problem.primitives
+                if primitive.name in source_devices
+                and primitive.net_for("g") == input_net
+            )
+            plans[input_net] = _NetRoutingRulePlan(
+                wired_terminals=frozenset(),
+                labelled_pins=(
+                    _PlannedLabel(
+                        terminal=f"port:{input_net}",
+                        point=state.port(input_net).point,
+                        side=PortSide.LEFT,
+                    ),
+                    *(
+                        _PlannedLabel(
+                            terminal=terminal,
+                            point=point,
+                            side=PortSide.LEFT,
+                        )
+                        for terminal, point in gate_pins
+                    ),
+                ),
+            )
+    if rules.enables(DrawingRuleId.SHARED_MUX_DATA_LABELS):
+        for data_net in bank.lanes[0].data_key:
+            seed_paths: list[WirePath] = []
+            labelled_pins: list[_PlannedLabel] = []
+            wired_terminals: set[str] = set()
+            source = source_by_output.get(data_net)
+            if source is not None:
+                source_pins = _motif_output_pins(state, source)
+                source_paths, source_anchor, source_terminal = _local_output_tree(
+                    source_pins
+                )
+                seed_paths.extend(source_paths)
+                labelled_pins.append(
+                    _PlannedLabel(
+                        terminal=source_terminal,
+                        point=source_anchor,
+                        side=PortSide.RIGHT,
+                    )
+                )
+                wired_terminals.update(label for label, _point in source_pins)
+            elif state.problem.net(data_net).is_port:
+                labelled_pins.append(
+                    _PlannedLabel(
+                        terminal=f"port:{data_net}",
+                        point=state.port(data_net).point,
+                        side=state.port(data_net).side,
+                    )
+                )
+
+            for lane in bank.lanes:
+                gate = (
+                    lane.low_gate if data_net == lane.data_when_low else lane.high_gate
+                )
+                endpoint_pins = _tg_endpoint_pins(state, gate, data_net)
+                seed_paths.extend(_bus_paths(endpoint_pins))
+                labelled_pins.append(
+                    _PlannedLabel(
+                        terminal=f"virtual:{data_net}:{lane.output}",
+                        point=_pin_center(
+                            endpoint_pins,
+                            rules.geometry.data_axis,
+                        ),
+                        side=PortSide.LEFT,
+                    )
+                )
+                wired_terminals.update(label for label, _point in endpoint_pins)
+            plans[data_net] = _NetRoutingRulePlan(
+                wired_terminals=frozenset(wired_terminals),
+                labelled_pins=tuple(labelled_pins),
+                seed_paths=tuple(seed_paths),
+            )
+
+    for lane in bank.lanes:
+        select_gate = _motif_gate_pins(state, lane.select_inverter)
+        select_driver = _motif_output_pins(state, lane.select_inverter)
+        select_port = (f"port:{lane.select}", state.port(lane.select).point)
+        high_select_pin = _gate_pin_for_net(state, lane.high_gate, lane.select)
+        low_select_pin = _gate_pin_for_net(state, lane.low_gate, lane.select)
+        select_center = _pin_center(select_gate, rules.geometry.data_axis)
+        plans[lane.select] = _NetRoutingRulePlan(
+            wired_terminals=frozenset(
+                (select_port[0], *(label for label, _point in select_gate))
+            ),
+            labelled_pins=(
+                _PlannedLabel(
+                    terminal=select_port[0],
+                    point=select_port[1],
+                    side=PortSide.LEFT,
+                ),
+                _PlannedLabel(
+                    terminal=high_select_pin[0],
+                    point=high_select_pin[1],
+                ),
+                _PlannedLabel(
+                    terminal=low_select_pin[0],
+                    point=low_select_pin[1],
+                ),
+            ),
+            seed_paths=(
+                *_bus_paths(select_gate),
+                _path_through(select_port[1], select_center),
+            ),
+        )
+
+        high_select_bar_pin = _gate_pin_for_net(
+            state,
+            lane.high_gate,
+            lane.select_bar,
+        )
+        low_select_bar_pin = _gate_pin_for_net(
+            state,
+            lane.low_gate,
+            lane.select_bar,
+        )
+        select_bar_center = _pin_center(select_driver, rules.geometry.data_axis)
+        plans[lane.select_bar] = _NetRoutingRulePlan(
+            wired_terminals=frozenset(label for label, _point in select_driver),
+            labelled_pins=(
+                _PlannedLabel(
+                    terminal=f"virtual:{lane.select_bar}",
+                    point=select_bar_center,
+                    side=PortSide.RIGHT,
+                ),
+                _PlannedLabel(
+                    terminal=high_select_bar_pin[0],
+                    point=high_select_bar_pin[1],
+                ),
+                _PlannedLabel(
+                    terminal=low_select_bar_pin[0],
+                    point=low_select_bar_pin[1],
+                ),
+            ),
+            seed_paths=_bus_paths(select_driver),
+        )
+
+        high_output = _tg_endpoint_pins(
+            state,
+            lane.high_gate,
+            lane.mux_output,
+        )
+        low_output = _tg_endpoint_pins(
+            state,
+            lane.low_gate,
+            lane.mux_output,
+        )
+        output_gate = _motif_gate_pins(state, lane.output_inverter)
+        high_center = _pin_center(high_output, rules.geometry.data_axis)
+        low_center = _pin_center(low_output, rules.geometry.data_axis)
+        gate_center = _pin_center(output_gate, rules.geometry.data_axis)
+        spine_center = GridPoint(high_center.x, gate_center.y)
+        plans[lane.mux_output] = _NetRoutingRulePlan(
+            seed_paths=(
+                *_bus_paths(high_output),
+                *_bus_paths(low_output),
+                *_bus_paths(output_gate),
+                _path_through(high_center, low_center),
+                _path_through(spine_center, gate_center),
+            )
+        )
+
+        output_pins = _motif_output_pins(state, lane.output_inverter)
+        output_center = _pin_center(output_pins, rules.geometry.data_axis)
+        output_port = (f"port:{lane.output}", state.port(lane.output).point)
+        plans[lane.output] = _NetRoutingRulePlan(
+            seed_paths=(
+                *_bus_paths(output_pins),
+                _path_through(output_center, output_port[1]),
+            )
+        )
+    return plans
+
+
+def _local_output_tree(
+    pins: tuple[tuple[str, GridPoint], ...],
+) -> tuple[tuple[WirePath, ...], GridPoint, str]:
+    """Connect a static-gate output locally and return a label anchor."""
+
+    if not pins:
+        raise ValueError("local output tree requires at least one pin")
+    anchor = max(
+        (point for _label, point in pins),
+        key=lambda point: (point.x, -point.y),
+    )
+    anchor_terminal = next(label for label, point in pins if point == anchor)
+    paths: list[WirePath] = []
+    for _label, point in pins:
+        if point == anchor:
+            continue
+        elbow = GridPoint(anchor.x, point.y)
+        paths.append(_path_through(point, elbow, anchor))
+    return tuple(paths), anchor, anchor_terminal
 
 
 def _motif_gate_pins(
@@ -2212,6 +3138,20 @@ def _motif_gate_pins(
     )
 
 
+def _motif_input_pins(
+    state: SchematicState,
+    motif: _StaticPlacementMotif,
+    net: str,
+) -> tuple[tuple[str, GridPoint], ...]:
+    """Return gate anchors in one static motif controlled by ``net``."""
+
+    return tuple(
+        _primitive_pin(state, primitive, "g")
+        for primitive, _top_net in (*motif.p_order, *motif.n_order)
+        if primitive.net_for("g") == net
+    )
+
+
 def _motif_output_pins(
     state: SchematicState,
     motif: _StaticPlacementMotif,
@@ -2221,11 +3161,15 @@ def _motif_output_pins(
     pins: list[tuple[str, GridPoint]] = []
     for primitive, _top_net in (*motif.p_order, *motif.n_order):
         terminal = next(
-            terminal
-            for terminal in ("d", "s")
-            if primitive.net_for(terminal) == motif.output
+            (
+                terminal
+                for terminal in ("d", "s")
+                if primitive.net_for(terminal) == motif.output
+            ),
+            None,
         )
-        pins.append(_primitive_pin(state, primitive, terminal))
+        if terminal is not None:
+            pins.append(_primitive_pin(state, primitive, terminal))
     return tuple(pins)
 
 
@@ -2357,6 +3301,7 @@ def _presentation_pins(
     net: str,
     *,
     hide_bulk: bool,
+    allow_bulk_only_well: bool = False,
 ) -> tuple[tuple[tuple[str, GridPoint], ...], tuple[str, ...]]:
     """Separate visible route anchors from implicit bulk connections."""
 
@@ -2367,7 +3312,12 @@ def _presentation_pins(
             for terminal, _point in raw
             if can_hide_bulk_terminal(state.problem, terminal, net)
         }
-        if hide_bulk and can_hide_bulk_net(state.problem, net)
+        if hide_bulk
+        and can_hide_bulk_net(
+            state.problem,
+            net,
+            allow_bulk_only_well=allow_bulk_only_well,
+        )
         else set()
     )
     visible = [(terminal, point) for terminal, point in raw if terminal not in hidden]

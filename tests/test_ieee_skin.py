@@ -802,6 +802,24 @@ def test_ieee_virtual_net_labels_do_not_add_fake_junction_dots() -> None:
         assert not [element for element in group.iter() if _tag(element) == "circle"]
 
 
+def test_ieee_bottom_labels_clear_their_own_stubs() -> None:
+    """A downward label uses glyph clearance, not a three-pixel baseline shift."""
+
+    _, root = _render_fixture("pipeline_dual_tg_mux_x1.cdl")
+    bottom_gaps: dict[str, float] = {}
+    for group in _elements_with_class(root, "net-label-group"):
+        line = _only([element for element in group.iter() if _tag(element) == "line"])
+        text = _only([element for element in group.iter() if _tag(element) == "text"])
+        start_y = float(line.attrib["y1"])
+        end_y = float(line.attrib["y2"])
+        if end_y <= start_y:
+            continue
+        bottom_gaps[group.attrib["data-label"]] = float(text.attrib["y"]) - end_y
+
+    assert set(bottom_gaps) == {"S0", "S0B", "S1", "S1B"}
+    assert all(gap >= 10.0 for gap in bottom_gaps.values())
+
+
 def test_ieee_crossing_is_plain_wire_ink_while_junction_is_a_dot() -> None:
     """Publication crossings add no gap or jump; same-net contacts use a dot."""
 

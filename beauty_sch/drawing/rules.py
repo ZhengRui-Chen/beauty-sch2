@@ -40,11 +40,17 @@ class DrawingRuleId(StrEnum):
     COMPACT_MOTIF_PITCH = "placement.compact_motif_pitch"
     CONTROL_DATA_LABELS = "presentation.control_data_labels"
     CONVENTIONAL_BULK_HIDDEN = "presentation.conventional_bulk_hidden"
+    BULK_ONLY_WELL_HIDDEN = "presentation.bulk_only_well_hidden"
     PHYSICAL_STATE_FEEDBACK = "routing.physical_state_feedback"
     MASTER_SLAVE_LATCH_TOPOLOGY = "topology.master_slave_latch"
+    COMPLEMENTARY_TG_MUX_TOPOLOGY = "topology.complementary_tg_mux"
     SYMMETRIC_LATCH_TEMPLATE = "placement.symmetric_latch_template"
+    SYMMETRIC_TG_MUX_LANES = "placement.symmetric_tg_mux_lanes"
+    SHARED_MUX_DATA_LABELS = "presentation.shared_mux_data_labels"
+    MUX_SOURCE_INPUT_LABELS = "presentation.mux_source_input_labels"
     SEPARATE_DATA_FEEDBACK_LANES = "routing.separate_data_feedback_lanes"
     LOCAL_SUPPLY_SYMBOLS = "presentation.local_supply_symbols"
+    TEXT_GRAPHICS_CLEARANCE = "tidy.text_graphics_clearance"
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +202,14 @@ _IEEE_RULES = (
         description="Conventional implicit MOS bulk connections stay hidden.",
     ),
     DrawingRule(
+        rule_id=DrawingRuleId.BULK_ONLY_WELL_HIDDEN,
+        level=RuleLevel.PREFERRED,
+        description=(
+            "Bulk-only well ports remain electrical nets but are omitted from "
+            "publication drawings."
+        ),
+    ),
+    DrawingRule(
         rule_id=DrawingRuleId.PHYSICAL_STATE_FEEDBACK,
         level=RuleLevel.REQUIRED,
         description="Latch state and feedback nets remain visible physical loops.",
@@ -206,9 +220,38 @@ _IEEE_RULES = (
         description="Master/slave registers expose two reciprocal inverter pairs.",
     ),
     DrawingRule(
+        rule_id=DrawingRuleId.COMPLEMENTARY_TG_MUX_TOPOLOGY,
+        level=RuleLevel.REQUIRED,
+        description=(
+            "Complementary-control transmission gates form atomic 2:1 mux lanes."
+        ),
+    ),
+    DrawingRule(
         rule_id=DrawingRuleId.SYMMETRIC_LATCH_TEMPLATE,
         level=RuleLevel.PREFERRED,
         description="Master and slave latches share one translated placement template.",
+    ),
+    DrawingRule(
+        rule_id=DrawingRuleId.SYMMETRIC_TG_MUX_LANES,
+        level=RuleLevel.PREFERRED,
+        description=(
+            "Mux lanes sharing data sources reuse one translated placement template."
+        ),
+    ),
+    DrawingRule(
+        rule_id=DrawingRuleId.SHARED_MUX_DATA_LABELS,
+        level=RuleLevel.PREFERRED,
+        description=(
+            "Parallel mux lanes may reference shared conditioned data with local "
+            "same-net labels."
+        ),
+    ),
+    DrawingRule(
+        rule_id=DrawingRuleId.MUX_SOURCE_INPUT_LABELS,
+        level=RuleLevel.PREFERRED,
+        description=(
+            "Repeated gate-only inputs in a shared mux data core use local labels."
+        ),
     ),
     DrawingRule(
         rule_id=DrawingRuleId.SEPARATE_DATA_FEEDBACK_LANES,
@@ -222,6 +265,14 @@ _IEEE_RULES = (
         rule_id=DrawingRuleId.LOCAL_SUPPLY_SYMBOLS,
         level=RuleLevel.PREFERRED,
         description="Publication schematics use local VDD and ground symbols.",
+    ),
+    DrawingRule(
+        rule_id=DrawingRuleId.TEXT_GRAPHICS_CLEARANCE,
+        level=RuleLevel.PREFERRED,
+        description=(
+            "The tidy stage minimizes overlap between text, symbols, wires, and "
+            "presentation stubs."
+        ),
     ),
 )
 

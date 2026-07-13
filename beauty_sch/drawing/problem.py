@@ -117,8 +117,19 @@ def can_hide_bulk_terminal(
     return False
 
 
-def can_hide_bulk_net(problem: SchematicProblem, net: str) -> bool:
-    """Return whether a bulk-only presentation may omit this whole rail."""
+def can_hide_bulk_net(
+    problem: SchematicProblem,
+    net: str,
+    *,
+    allow_bulk_only_well: bool = False,
+) -> bool:
+    """Return whether a bulk-only presentation may omit this whole rail.
+
+    A distinct well port is eligible only when the active rule profile allows
+    it, every connection is a polarity-correct MOS bulk, and a separate active
+    rail of the same role still supplies source/drain terminals.  The net stays
+    in the electrical IR; this decision is presentation-only.
+    """
 
     try:
         role = problem.net(net).role
@@ -133,6 +144,34 @@ def can_hide_bulk_net(problem: SchematicProblem, net: str) -> bool:
     )
     if has_non_bulk_terminal:
         return True
+    if allow_bulk_only_well:
+        drawing_net = problem.net(net)
+        bulk_terminals = tuple(
+            f"{primitive.name}.{pin.terminal}"
+            for primitive in problem.primitives
+            for pin in primitive.pins
+            if pin.net == net
+        )
+        has_active_peer = any(
+            candidate.name != net
+            and candidate.role == role
+            and any(
+                pin.net == candidate.name and pin.terminal in {"d", "s"}
+                for primitive in problem.primitives
+                for pin in primitive.pins
+            )
+            for candidate in problem.nets
+        )
+        if (
+            drawing_net.is_port
+            and bulk_terminals
+            and all(
+                can_hide_bulk_terminal(problem, terminal, net)
+                for terminal in bulk_terminals
+            )
+            and has_active_peer
+        ):
+            return True
     same_role_nets = sum(item.role == role for item in problem.nets)
     return same_role_nets == 1
 

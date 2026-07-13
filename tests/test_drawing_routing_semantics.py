@@ -8,7 +8,9 @@ import pytest
 
 from beauty_sch.cdl import NetRoleRules
 from beauty_sch.drawing import (
+    IEEE_PUBLICATION_RULES,
     AStarRouter,
+    DrawingRuleId,
     GridPoint,
     NetLabel,
     Orientation,
@@ -325,7 +327,7 @@ def test_two_terminal_diode_is_placed_and_routed_without_port_collision() -> Non
     assert result.final_state.port("C").side.value == "right"
 
 
-def test_separate_well_supply_is_explicit_even_when_classified_as_power() -> None:
+def test_bulk_only_well_is_hidden_without_changing_the_electrical_net() -> None:
     defaults = NetRoleRules()
     rules = NetRoleRules(
         power_nets=(*defaults.power_nets, "VNW"),
@@ -335,6 +337,32 @@ def test_separate_well_supply_is_explicit_even_when_classified_as_power() -> Non
     result = draw_subckt(
         _subckt("pipeline_separate_well_inv.cdl"),
         net_role_rules=rules,
+    )
+    route = next(item for item in result.final_state.routes if item.net == "VNW")
+    svg = SvgRenderer().render(result.final_state)
+
+    assert result.quality.electrical_status == "PASS"
+    assert result.final_state.problem.net("VNW").is_port
+    assert route.paths == ()
+    assert route.labels == ()
+    assert set(route.hidden_terminals) == {"MP0.b", "port:VNW"}
+    assert 'data-terminal="MP0.b"' not in svg
+    assert 'data-label="VNW"' not in svg
+
+
+def test_bulk_only_well_rule_can_be_disabled_for_debugging() -> None:
+    explicit_bulk_rules = replace(
+        IEEE_PUBLICATION_RULES,
+        name="explicit-bulk-test",
+        rules=tuple(
+            rule
+            for rule in IEEE_PUBLICATION_RULES.rules
+            if rule.rule_id != DrawingRuleId.BULK_ONLY_WELL_HIDDEN
+        ),
+    )
+    result = draw_subckt(
+        _subckt("pipeline_separate_well_inv.cdl"),
+        rules=explicit_bulk_rules,
     )
     route = next(item for item in result.final_state.routes if item.net == "VNW")
     svg = SvgRenderer().render(result.final_state)
