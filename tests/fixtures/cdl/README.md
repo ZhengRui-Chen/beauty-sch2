@@ -10,6 +10,12 @@ Committed fixtures under `valid/` are synthetic and safe to publish:
 - Neutral cell/library names only.
 - Handwritten topologies for parser/schematic tests.
 - Device sizes use arbitrary, non-process-specific values.
+- `pipeline_inv_x1`, `pipeline_nand2_x1`, `pipeline_nor2_x1`,
+  `pipeline_tg_x1`, `pipeline_body_bias_inv`, `pipeline_explicit_body_inv`,
+  `pipeline_separate_well_inv`, and `pipeline_diode_x1` are small, manually
+  inspectable drawing-flow fixtures. The body-bias cells verify that signal,
+  opposite-rail, and independent-well bulks remain explicit; the diode cell
+  exercises non-MOS placement, rotation-ready anchors, and port legalization.
 
 Local/private fixtures (not tracked by git):
 - `local_sources/`: Place IP-sensitive netlists here (`.cdl`/`.spi` are treated the same).

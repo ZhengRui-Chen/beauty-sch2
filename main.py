@@ -28,6 +28,22 @@ from beauty_sch.cdl import (
     build_connectivity,
     parse_cdl_file,
 )
+from beauty_sch.drawing import (
+    DIAGNOSTIC_RULES,
+    IEEE_PUBLICATION_RULES,
+    STRICT_NO_CROSSING_RULES,
+    AStarRouter,
+    ClassicSkin,
+    DebugSkin,
+    IeeeSkin,
+    ManhattanRouter,
+    PipelineConfig,
+    SchematicSkin,
+    SvgRenderer,
+    built_in_registry,
+    draw_subckt,
+    write_pipeline_artifacts,
+)
 from beauty_sch.logging_utils import configure_logging, get_logger
 
 APP_NAME = "beauty-sch"
@@ -134,6 +150,77 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         logger.info("Wrote PNG: %s", args.png_out)
 
+    if args.schematic_svg is not None or args.pipeline_dir is not None:
+        defaults = PipelineConfig()
+        config = PipelineConfig(
+            partitioners=tuple(args.partitioner) or defaults.partitioners,
+            placers=tuple(args.placer) or defaults.placers,
+            routers=tuple(args.router) or defaults.routers,
+            tidiers=tuple(args.tidier) or defaults.tidiers,
+            seed=args.seed,
+        )
+        registry = built_in_registry()
+        registry.register_router(
+            AStarRouter(
+                use_net_labels=not args.wire_all,
+                hide_bulk=not args.show_bulk,
+            )
+        )
+        registry.register_router(
+            ManhattanRouter(
+                use_net_labels=not args.wire_all,
+                hide_bulk=not args.show_bulk,
+            )
+        )
+        result = draw_subckt(
+            subckt,
+            config=config,
+            registry=registry,
+            net_role_rules=rules,
+            rules={
+                "ieee": IEEE_PUBLICATION_RULES,
+                "strict-no-crossing": STRICT_NO_CROSSING_RULES,
+                "diagnostic": DIAGNOSTIC_RULES,
+            }[args.rule_profile],
+        )
+        skins: dict[str, SchematicSkin] = {
+            "ieee": IeeeSkin(),
+            "classic": ClassicSkin(),
+            "debug": DebugSkin(),
+        }
+        skin = skins[args.skin]
+        for snapshot in result.snapshots[1:]:
+            logger.info(
+                "drawing stage=%s algorithm=%s hard_violations=%d cost=%.4f",
+                snapshot.stage.value,
+                snapshot.algorithm,
+                len(snapshot.cost.hard_violations),
+                snapshot.cost.total,
+            )
+        logger.info(
+            "drawing quality electrical=%s score=%.2f grade=%s",
+            result.quality.electrical_status,
+            result.quality.score,
+            result.quality.grade,
+        )
+
+        if args.pipeline_dir is not None:
+            manifest = write_pipeline_artifacts(result, args.pipeline_dir, skin=skin)
+            logger.info(
+                "Wrote pipeline artifacts: %s (%d files)",
+                manifest.root,
+                len(manifest.files),
+            )
+        if args.schematic_svg is not None:
+            args.schematic_svg.parent.mkdir(parents=True, exist_ok=True)
+            SvgRenderer(skin=skin).write(result.final_state, args.schematic_svg)
+            logger.info("Wrote schematic SVG: %s", args.schematic_svg)
+
+        if result.quality.electrical_status != "PASS":
+            for violation in result.quality.hard_violations:
+                logger.error("drawing violation: %s", violation)
+            return 2
+
     return 0
 
 
@@ -186,6 +273,74 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dot-out", type=Path, default=None, help="Write DOT to path")
     parser.add_argument("--png-out", type=Path, default=None, help="Write PNG to path")
+    parser.add_argument(
+        "--schematic-svg",
+        type=Path,
+        default=None,
+        help="Run the drawing flow and write the final schematic SVG",
+    )
+    parser.add_argument(
+        "--pipeline-dir",
+        type=Path,
+        default=None,
+        help="Write JSON/SVG snapshots and the independent quality report",
+    )
+    parser.add_argument(
+        "--partitioner",
+        action="append",
+        choices=("flat", "connectivity"),
+        default=[],
+        help="Partition candidate (repeat to compare candidates)",
+    )
+    parser.add_argument(
+        "--placer",
+        action="append",
+        choices=("cmos-row", "topology", "annealing"),
+        default=[],
+        help="Placement candidate (repeat to compare candidates)",
+    )
+    parser.add_argument(
+        "--router",
+        action="append",
+        choices=("manhattan", "astar"),
+        default=[],
+        help="Routing candidate (repeat to compare candidates)",
+    )
+    parser.add_argument(
+        "--tidier",
+        action="append",
+        choices=("noop", "orthogonal"),
+        default=[],
+        help="Tidy candidate (repeat to compare candidates)",
+    )
+    parser.add_argument(
+        "--skin",
+        choices=("ieee", "classic", "debug"),
+        default="ieee",
+        help="Visual skin; geometry and cost are unchanged",
+    )
+    parser.add_argument(
+        "--rule-profile",
+        choices=("ieee", "strict-no-crossing", "diagnostic"),
+        default="ieee",
+        help="Executable geometry, presentation, and crossing policy",
+    )
+    parser.add_argument(
+        "--wire-all",
+        action="store_true",
+        help="Draw gate-control nets as wires instead of local labels",
+    )
+    parser.add_argument(
+        "--show-bulk",
+        action="store_true",
+        help="Route and render MOS bulk terminals instead of hiding them",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Deterministic seed used by optimization algorithms",
+    )
     parser.add_argument(
         "--log-level",
         default="INFO",

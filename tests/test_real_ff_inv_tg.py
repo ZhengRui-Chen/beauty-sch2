@@ -2,27 +2,21 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import networkx as nx
+
 from beauty_sch.cdl import (
     CdlDeviceMapping,
+    DeviceKind,
     LineFormat,
     MappingOptions,
     ModelPatternDef,
-    NetRole,
+    MosDevice,
     PinRole,
+    Subckt,
     parse_cdl_file,
 )
-from beauty_sch.cdl.connectivity import build_bipartite_multigraph
-from beauty_sch.cdl.ir import DeviceKind
-from beauty_sch.schematic import (
-    EdgePat,
-    LeafPat,
-    NodeConstraint,
-    Rule,
-    Var,
-    build_switchgraph,
-    find_rule_matches,
-    reduce_to_fixedpoint,
-)
+
+DFF_FIXTURE = Path("tests/fixtures/cdl/valid/generic_cells__dffq_x1.cdl")
 
 
 def _nfet_pfet_mapping() -> CdlDeviceMapping:
@@ -44,89 +38,139 @@ def _nfet_pfet_mapping() -> CdlDeviceMapping:
     )
 
 
-def test_real_dff_inv_and_tg_stats() -> None:
-    path = Path("tests/fixtures/cdl/valid/generic_cells__dffq_x1.cdl")
-    netlist = parse_cdl_file(path, mapping=_nfet_pfet_mapping())
+def _load_dff() -> tuple[Subckt, dict[str, MosDevice]]:
+    """Load the DFF fixture and return its MOS devices by instance name."""
+
+    netlist = parse_cdl_file(DFF_FIXTURE, mapping=_nfet_pfet_mapping())
     subckt = netlist.subckts["DFFQ_X1"]
+    devices = {
+        device.name: device
+        for device in subckt.devices
+        if isinstance(device, MosDevice)
+    }
+    return subckt, devices
 
-    bipartite = build_bipartite_multigraph(subckt)
-    sg = build_switchgraph(bipartite)
-    reduced = reduce_to_fixedpoint(sg)
 
-    # INV: (Y -VDD) PMOS + (Y -VSS) NMOS with the same gate net A.
-    a = Var("A")
-    y = Var("Y")
-    vdd = Var("VDD")
-    vss = Var("VSS")
-    inv_rule = Rule(
-        name="inv",
-        node_constraints={
-            "VDD": NodeConstraint(net_role=NetRole.POWER.value),
-            "VSS": NodeConstraint(net_role=NetRole.GROUND.value),
-        },
-        edges=(
-            EdgePat(u=y, v=vdd, kind="PMOS", expr=LeafPat(a)),
-            EdgePat(u=y, v=vss, kind="NMOS", expr=LeafPat(a)),
-        ),
-    )
+def _inverter_relations(devices: dict[str, MosDevice]) -> set[tuple[str, str]]:
+    """Return ``(input, output)`` pairs for complementary static inverters."""
 
-    # TG: NMOS + PMOS in parallel between the same diffusion endpoints.
-    # (We do not require complementary gates here.)
-    x = Var("X")
-    z = Var("Z")
-    en = Var("EN")
-    enb = Var("ENB")
-    tg_rule = Rule(
-        name="tg",
-        node_constraints={
-            "X": NodeConstraint(net_role=NetRole.SIGNAL.value),
-            "Z": NodeConstraint(net_role=NetRole.SIGNAL.value),
-        },
-        edges=(
-            EdgePat(u=x, v=z, kind="NMOS", expr=LeafPat(en)),
-            EdgePat(u=x, v=z, kind="PMOS", expr=LeafPat(enb)),
-        ),
-    )
+    pmos_relations = {
+        (device.pins.g, device.pins.d)
+        for device in devices.values()
+        if device.kind == DeviceKind.PMOS
+        and device.pins.s == "VDD"
+        and device.pins.b == "VDD"
+    }
+    nmos_relations = {
+        (device.pins.g, device.pins.d)
+        for device in devices.values()
+        if device.kind == DeviceKind.NMOS
+        and device.pins.s == "VSS"
+        and device.pins.b == "VSS"
+    }
+    return pmos_relations & nmos_relations
 
-    inv_matches = find_rule_matches(reduced, inv_rule)
-    tg_matches = find_rule_matches(reduced, tg_rule)
 
-    inv_pairs = sorted(
-        {(m.bindings["Y"], m.bindings["A"]) for m in inv_matches}, key=lambda p: p[0]
-    )
-    tg_pairs = sorted(
-        {(m.bindings["X"], m.bindings["Z"]) for m in tg_matches}, key=lambda p: p[0]
-    )
+def _transmission_gates(
+    devices: dict[str, MosDevice],
+) -> dict[frozenset[str], tuple[MosDevice, MosDevice]]:
+    """Return parallel NMOS/PMOS pairs keyed by diffusion endpoints."""
 
-    device_count = len(subckt.devices)
-    port_count = len(subckt.ports)
-    bipartite_nodes = bipartite.number_of_nodes()
-    bipartite_edges = bipartite.number_of_edges()
-    switchgraph_nodes = sg.graph.number_of_nodes()
-    switchgraph_edges = sg.graph.number_of_edges()
-    reduced_nodes = reduced.graph.number_of_nodes()
-    reduced_edges = reduced.graph.number_of_edges()
+    candidates: dict[frozenset[str], dict[DeviceKind, MosDevice]] = {}
+    for device in devices.values():
+        endpoints = frozenset((device.pins.d, device.pins.s))
+        candidates.setdefault(endpoints, {})[device.kind] = device
+    return {
+        endpoints: (by_kind[DeviceKind.NMOS], by_kind[DeviceKind.PMOS])
+        for endpoints, by_kind in candidates.items()
+        if DeviceKind.NMOS in by_kind and DeviceKind.PMOS in by_kind
+    }
 
-    print(
-        "\n".join(
-            [
-                f"[DFF] {subckt.name}: devices={device_count} ports={port_count}",
-                f"[DFF] bipartite: nodes={bipartite_nodes} edges={bipartite_edges}",
-                f"[DFF] sg: nodes={switchgraph_nodes} edges={switchgraph_edges}",
-                f"[DFF] reduced: nodes={reduced_nodes} edges={reduced_edges}",
-                f"[DFF] INV matches={len(inv_matches)} unique={len(inv_pairs)}",
-                f"[DFF] TG matches={len(tg_matches)} unique={len(tg_pairs)}",
-                f"[DFF] INV samples={inv_pairs[:8]}",
-                f"[DFF] TG samples={tg_pairs[:8]}",
-            ]
-        )
-    )
 
-    # Sanity: a DFF contains multiple inverters (clock buffers, storage, output).
-    assert len(inv_matches) >= 3
+def _tg_is_on(
+    nmos: MosDevice,
+    pmos: MosDevice,
+    *,
+    clock: int,
+) -> bool:
+    """Evaluate ideal TG enablement under ``CKB = not CK``."""
 
-    # This DFF implementation contains at least two transmission gates.
-    assert len(tg_matches) >= 2
+    values = {"CK": clock, "CKB": 1 - clock}
+    return values[nmos.pins.g] == 1 and values[pmos.pins.g] == 0
 
-    # Ensure we don't double-count undirected endpoint swaps for TG.
-    assert all(m.bindings["X"] <= m.bindings["Z"] for m in tg_matches)
+
+def test_real_dff_has_exact_static_latch_topology() -> None:
+    """The 14T DFF has two explicit cross-coupled static latch cores."""
+
+    subckt, devices = _load_dff()
+
+    assert subckt.ports == ["D", "CK", "Q", "VDD", "VSS"]
+    assert set(devices) == {
+        "MCKP0",
+        "MCKN0",
+        "MTGN0",
+        "MTGP0",
+        "MMP0",
+        "MMN0",
+        "MFBP0",
+        "MFBN0",
+        "MTG1N0",
+        "MTG1P0",
+        "MSP0",
+        "MSN0",
+        "MOP0",
+        "MON0",
+    }
+    assert len(subckt.devices) == 14
+
+    inverter_relations = _inverter_relations(devices)
+    assert inverter_relations == {
+        ("CK", "CKB"),
+        ("M", "S"),
+        ("S", "M"),
+        ("Q", "QB"),
+        ("QB", "Q"),
+    }
+
+    dependency_graph: nx.DiGraph[str] = nx.DiGraph()
+    dependency_graph.add_edges_from(inverter_relations)
+    feedback_components = {
+        frozenset(component)
+        for component in nx.strongly_connected_components(dependency_graph)
+        if len(component) > 1
+    }
+    assert feedback_components == {
+        frozenset(("M", "S")),
+        frozenset(("Q", "QB")),
+    }
+    assert all(len(component) == 2 for component in feedback_components)
+
+    all_nets = set(subckt.ports)
+    for device in devices.values():
+        all_nets.update((device.pins.d, device.pins.g, device.pins.s, device.pins.b))
+    assert "QI" not in all_nets
+
+
+def test_real_dff_tgs_use_complementary_clock_phases() -> None:
+    """The low-phase input TG and high-phase transfer TG form a positive DFF."""
+
+    _, devices = _load_dff()
+    transmission_gates = _transmission_gates(devices)
+    assert set(transmission_gates) == {
+        frozenset(("D", "M")),
+        frozenset(("M", "Q")),
+    }
+
+    input_nmos, input_pmos = transmission_gates[frozenset(("D", "M"))]
+    transfer_nmos, transfer_pmos = transmission_gates[frozenset(("M", "Q"))]
+
+    assert (input_nmos.name, input_pmos.name) == ("MTGN0", "MTGP0")
+    assert (input_nmos.pins.g, input_pmos.pins.g) == ("CKB", "CK")
+    assert (transfer_nmos.name, transfer_pmos.name) == ("MTG1N0", "MTG1P0")
+    assert (transfer_nmos.pins.g, transfer_pmos.pins.g) == ("CK", "CKB")
+
+    # CK=0 samples D into M; CK=1 transfers the stored M value directly to Q.
+    assert _tg_is_on(input_nmos, input_pmos, clock=0)
+    assert not _tg_is_on(transfer_nmos, transfer_pmos, clock=0)
+    assert not _tg_is_on(input_nmos, input_pmos, clock=1)
+    assert _tg_is_on(transfer_nmos, transfer_pmos, clock=1)
