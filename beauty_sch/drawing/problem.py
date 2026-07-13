@@ -213,10 +213,10 @@ def prefers_local_labels(problem: SchematicProblem, net: str) -> bool:
 
     gate_count, diffusion_count = signal_terminal_counts(problem, net)
     if gate_count == 0:
-        return False
+        return not drawing_net.is_port and diffusion_count >= 3
     if diffusion_count == 0:
         if not drawing_net.is_port:
-            return False
+            return gate_count >= 2
         if gate_count == 1:
             return True
         return any(

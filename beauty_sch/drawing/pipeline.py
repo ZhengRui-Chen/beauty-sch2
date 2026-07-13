@@ -14,8 +14,10 @@ from beauty_sch.drawing.algorithms import (
     ConnectivityPartitioner,
     FlatPartitioner,
     ManhattanRouter,
+    NegotiatedRouter,
     NoOpTidier,
     OrthogonalTidier,
+    StructuralPartitioner,
     TopologyPlacer,
 )
 from beauty_sch.drawing.contracts import (
@@ -51,9 +53,9 @@ class DrawingPipelineError(BeautySchError):
 class PipelineConfig:
     """Names of plugins expanded as a complete cross-stage portfolio."""
 
-    partitioners: tuple[str, ...] = ("connectivity",)
+    partitioners: tuple[str, ...] = ("connectivity", "structural")
     placers: tuple[str, ...] = ("topology", "annealing", "cmos-row")
-    routers: tuple[str, ...] = ("astar", "manhattan")
+    routers: tuple[str, ...] = ("negotiated", "manhattan")
     tidiers: tuple[str, ...] = ("orthogonal",)
     seed: int = 0
 
@@ -120,11 +122,13 @@ def built_in_registry() -> AlgorithmRegistry:
     registry = AlgorithmRegistry()
     registry.register_partitioner(FlatPartitioner())
     registry.register_partitioner(ConnectivityPartitioner())
+    registry.register_partitioner(StructuralPartitioner())
     registry.register_placer(CmosRowPlacer())
     registry.register_placer(TopologyPlacer())
     registry.register_placer(AnnealingPlacer())
     registry.register_router(ManhattanRouter())
     registry.register_router(AStarRouter())
+    registry.register_router(NegotiatedRouter())
     registry.register_tidier(NoOpTidier())
     registry.register_tidier(OrthogonalTidier())
     return registry

@@ -30,6 +30,12 @@ SchematicProblem
          └─ skin + SVG
 ```
 
+Before a structural partition, the optional analysis pass derives immutable
+macro hints from the original devices: complementary inverters, transmission
+gates, and connected residual logic.  It records block coverage, signal
+dependencies, feedback SCCs, and deterministic logic depth.  The electrical
+primitive list is never reduced or replaced.
+
 `SchematicState` is frozen and contains tuples rather than mutable graphs. A
 later algorithm cannot mutate an earlier checkpoint. `state_to_dict()` writes a
 stable schema and `state_from_dict()` reconstructs it without loss.
@@ -101,9 +107,9 @@ plugin that changes the original problem, schema, or any upstream-stage field.
 
 | Stage | Reference | Optimizing alternative |
 |---|---|---|
-| partition | `flat` | `connectivity`: semantic DFF and parallel TG-mux blocks first, then weighted signal-net modularity with partition-size legalization |
+| partition | `flat` | `connectivity`: weighted signal-net modularity; `structural`: motif-locked macro blocks plus residual logic dependencies; both retain the original primitives |
 | place | `cmos-row`: VDD top, PMOS upper row, NMOS lower row, shared gates aligned | `topology`: parallel banks across, series chains down, mirrored transmission gates, reciprocal-latch templates, symmetric TG-mux lanes, and compound motifs; `annealing`: seeded cost search |
-| route | `manhattan`: length-first obstacle-aware search | `astar`: bend/crossing-aware multi-source search; both may choose checked labels and hidden bulks |
+| route | `manhattan`: length-first obstacle-aware search | `astar`: bend/crossing-aware multi-source search; `negotiated`: deterministic fanout/port/reverse order trials with legality-first selection; all may choose checked labels and hidden bulks |
 | tidy | `noop` | `orthogonal`: remove repeated points, cycles, collinear points, and duplicate paths, then minimize text/text, text/symbol, text/wire, and text/stub collisions transactionally |
 
 `AStarRouter` and `ManhattanRouter` expose `use_net_labels` and `hide_bulk`.

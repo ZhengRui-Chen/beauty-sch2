@@ -29,8 +29,10 @@ from beauty_sch.drawing import (
     SchematicState,
     StageContext,
     StageEvent,
+    StructuralPartitioner,
     SvgRenderer,
     WirePath,
+    analyze_structure,
     build_initial_state,
     built_in_registry,
     draw_subckt,
@@ -95,6 +97,30 @@ def test_quality_confidence_reports_topology_coverage_not_constant_certainty() -
 
     assert inverter.quality.confidence >= 0.9
     assert flip_flop.quality.confidence < inverter.quality.confidence
+
+
+def test_structural_analysis_preserves_devices_and_finds_transmission_gate() -> None:
+    state = build_initial_state(_subckt("pipeline_dual_tg_mux_x1.cdl"))
+    analysis = analyze_structure(state)
+
+    assert analysis.coverage > 0.5
+    assert any(block.kind == "transmission_gate" for block in analysis.blocks)
+    members = {member for block in analysis.blocks for member in block.members}
+    assert members == {primitive.name for primitive in state.problem.primitives}
+    assert all(block.name for block in analysis.blocks)
+
+
+def test_structural_partitioner_is_a_replaceable_stage_with_annotations() -> None:
+    state = build_initial_state(_subckt("pipeline_dual_tg_mux_x1.cdl"))
+    result = StructuralPartitioner().partition(state, StageContext())
+
+    assert result.algorithm == "structural"
+    annotations = dict(result.annotations)
+    assert annotations["partition_style"] == "structural-blocks"
+    assert annotations["structure_summary"]
+    assert {
+        member for partition in result.partitions for member in partition.members
+    } == {primitive.name for primitive in state.problem.primitives}
 
 
 def test_problem_keeps_original_models_params_and_diode() -> None:

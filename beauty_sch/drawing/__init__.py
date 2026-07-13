@@ -7,8 +7,10 @@ from beauty_sch.drawing.algorithms import (
     ConnectivityPartitioner,
     FlatPartitioner,
     ManhattanRouter,
+    NegotiatedRouter,
     NoOpTidier,
     OrthogonalTidier,
+    StructuralPartitioner,
     TopologyPlacer,
 )
 from beauty_sch.drawing.contracts import (
@@ -125,6 +127,12 @@ from beauty_sch.drawing.skins import (
     SkinMetrics,
     SvgTransform,
 )
+from beauty_sch.drawing.structure import (
+    StructuralAnalysis,
+    StructuralBlock,
+    StructuralEdge,
+    analyze_structure,
+)
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -157,12 +165,14 @@ __all__ = [
     "STRICT_NO_CROSSING_RULES",
     "FlatPartitioner",
     "ManhattanRouter",
+    "NegotiatedRouter",
     "NetLabel",
     "NetRoute",
     "Orientation",
     "NoOpTidier",
     "OptimizationResult",
     "OrthogonalTidier",
+    "StructuralPartitioner",
     "Partitioner",
     "Partition",
     "PipelineConfig",
@@ -188,6 +198,9 @@ __all__ = [
     "StageContext",
     "StageEvent",
     "StageObserver",
+    "StructuralAnalysis",
+    "StructuralBlock",
+    "StructuralEdge",
     "SvgRenderer",
     "SvgTransform",
     "Tidier",
@@ -229,5 +242,6 @@ __all__ = [
     "state_from_dict",
     "state_to_dict",
     "terminal_point",
+    "analyze_structure",
     "write_pipeline_artifacts",
 ]

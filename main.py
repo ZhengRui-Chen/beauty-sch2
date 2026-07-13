@@ -37,6 +37,7 @@ from beauty_sch.drawing import (
     DebugSkin,
     IeeeSkin,
     ManhattanRouter,
+    NegotiatedRouter,
     PipelineConfig,
     SchematicSkin,
     SvgRenderer,
@@ -172,6 +173,12 @@ def main(argv: list[str] | None = None) -> int:
                 hide_bulk=not args.show_bulk,
             )
         )
+        registry.register_router(
+            NegotiatedRouter(
+                use_net_labels=not args.wire_all,
+                hide_bulk=not args.show_bulk,
+            )
+        )
         result = draw_subckt(
             subckt,
             config=config,
@@ -288,7 +295,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--partitioner",
         action="append",
-        choices=("flat", "connectivity"),
+        choices=("flat", "connectivity", "structural"),
         default=[],
         help="Partition candidate (repeat to compare candidates)",
     )
@@ -302,7 +309,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--router",
         action="append",
-        choices=("manhattan", "astar"),
+        choices=("manhattan", "astar", "negotiated"),
         default=[],
         help="Routing candidate (repeat to compare candidates)",
     )

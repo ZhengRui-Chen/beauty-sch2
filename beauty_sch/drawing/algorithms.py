@@ -19,9 +19,16 @@ import networkx as nx
 
 from beauty_sch.cdl import DeviceKind, NetRole
 from beauty_sch.drawing.contracts import StageContext
-from beauty_sch.drawing.costs import score_placement, score_tidy, simplify_path
+from beauty_sch.drawing.costs import (
+    CostReport,
+    score_placement,
+    score_routing,
+    score_tidy,
+    simplify_path,
+)
 from beauty_sch.drawing.ir import (
     DevicePlacement,
+    DrawingNet,
     DrawingStage,
     GridBounds,
     GridPoint,
@@ -52,6 +59,7 @@ from beauty_sch.drawing.rules import (
     DrawingRuleSet,
     GeometryProfile,
 )
+from beauty_sch.drawing.structure import StructuralBlock, analyze_structure
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +194,61 @@ class ConnectivityPartitioner:
             ports=(),
             routes=(),
         )
+        context.emit(
+            stage=DrawingStage.PARTITION,
+            algorithm=self.name,
+            iteration=0,
+            state=result,
+        )
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class StructuralPartitioner:
+    """Partition recognized motifs and residual logic into macro blocks."""
+
+    name: str = "structural"
+
+    def partition(self, state: SchematicState, context: StageContext) -> SchematicState:
+        """Produce semantic blocks when analysis has meaningful coverage."""
+
+        semantic = _semantic_dff_partitions(state, context.rules)
+        if semantic is None:
+            semantic = _semantic_tg_mux_partitions(state, context.rules)
+        if semantic is not None:
+            partitions = semantic
+            summary = "recognized-template"
+            coverage = 1.0
+        else:
+            analysis = analyze_structure(state)
+            if len(state.problem.primitives) < 8 or analysis.coverage < 0.20:
+                fallback = ConnectivityPartitioner().partition(state, context)
+                result = replace(fallback, algorithm=self.name)
+                result = result.with_annotation(
+                    "partition_style", "connectivity-fallback"
+                ).with_annotation("structure_coverage", f"{analysis.coverage:.3f}")
+                context.emit(
+                    stage=DrawingStage.PARTITION,
+                    algorithm=self.name,
+                    iteration=0,
+                    state=result,
+                )
+                return result
+            partitions = analysis.partitions
+            summary = analysis.summary()
+            coverage = analysis.coverage
+        result = replace(
+            state,
+            stage=DrawingStage.PARTITION,
+            algorithm=self.name,
+            partitions=partitions,
+            placements=(),
+            ports=(),
+            routes=(),
+        ).with_annotation("partition_style", "structural-blocks")
+        result = result.with_annotation(
+            "structure_coverage", f"{coverage:.3f}"
+        ).with_annotation("structure_summary", summary)
         context.emit(
             stage=DrawingStage.PARTITION,
             algorithm=self.name,
@@ -333,8 +396,13 @@ class TopologyPlacer:
             placements = _compound_motif_placements(state, context.rules)
             presentation = "compound-motifs"
         if placements is None:
+            if dict(state.annotations).get("partition_style") == "structural-blocks":
+                placements = _structured_cmos_placements(state, context.rules)
+            presentation = (
+                "structured-blocks" if placements is not None else "cmos-row-fallback"
+            )
+        if placements is None:
             placements = base.placements
-            presentation = "cmos-row-fallback"
 
         max_x = max((placement.center.x for placement in placements), default=4)
         max_y = max((placement.center.y for placement in placements), default=11)
@@ -498,6 +566,7 @@ class AStarRouter:
     crossing_penalty: float = 4.0
     use_net_labels: bool = True
     hide_bulk: bool = True
+    signal_order: str = "fanout"
     name: str = "astar"
 
     def route(self, state: SchematicState, context: StageContext) -> SchematicState:
@@ -614,9 +683,7 @@ class AStarRouter:
         routing_rule_plans.update(_dff_routing_rule_plans(state, context.rules))
         routing_rule_plans.update(_tg_mux_routing_rule_plans(state, context.rules))
         signals = [net for net in state.problem.nets if net.role == NetRole.SIGNAL]
-        signals.sort(
-            key=lambda net: (-len(route_pin_points(state, net.name)), net.name)
-        )
+        signals.sort(key=lambda net: _signal_order_key(state, net, self.signal_order))
         for iteration, net in enumerate(signals, start=1):
             pins, hidden = _presentation_pins(
                 state,
@@ -778,6 +845,51 @@ class AStarRouter:
             algorithm=self.name,
             routes=routes,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class NegotiatedRouter:
+    """Try deterministic net orders and retain the best legal route forest."""
+
+    orders: tuple[str, ...] = ("fanout", "ports-first", "reverse")
+    use_net_labels: bool = True
+    hide_bulk: bool = True
+    name: str = "negotiated"
+
+    def route(self, state: SchematicState, context: StageContext) -> SchematicState:
+        """Route several orderings, selecting legality before soft cost."""
+
+        candidates: list[tuple[SchematicState, CostReport]] = []
+        failures: list[str] = []
+        for order in self.orders:
+            try:
+                candidate = AStarRouter(
+                    signal_order=order,
+                    use_net_labels=self.use_net_labels,
+                    hide_bulk=self.hide_bulk,
+                ).route(state, context)
+            except (KeyError, ValueError) as error:
+                failures.append(f"{order}: {error}")
+                continue
+            report = score_routing(candidate, context.cost_model, context.rules)
+            candidates.append((candidate, report))
+        if not candidates:
+            raise ValueError(
+                "negotiated router produced no candidate"
+                + (f" ({'; '.join(failures)})" if failures else "")
+            )
+        selected, _report = min(
+            candidates,
+            key=lambda item: item[1].selection_key,
+        )
+        result = replace(selected, algorithm=self.name)
+        context.emit(
+            stage=DrawingStage.ROUTE,
+            algorithm=self.name,
+            iteration=len(candidates),
+            state=result,
+        )
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -2403,6 +2515,111 @@ def _static_cmos_placements(
     return tuple(sorted(placements, key=lambda item: item.device))
 
 
+def _structured_cmos_placements(
+    state: SchematicState,
+    rules: DrawingRuleSet,
+) -> tuple[DevicePlacement, ...] | None:
+    """Place generic CMOS blocks in a compact two-dimensional flow layout.
+
+    This is the topology-aware fallback for cells that are too large for one
+    static-gate template.  Recognized inverters and transmission gates remain
+    atomic; residual devices are placed as small CMOS blocks.  Logic depth
+    controls columns while blocks at the same depth occupy separate rows.
+    """
+
+    if any(
+        primitive.kind not in {DeviceKind.PMOS, DeviceKind.NMOS}
+        for primitive in state.problem.primitives
+    ):
+        return None
+    analysis = analyze_structure(state)
+    if not analysis.blocks:
+        return None
+
+    depths = analysis.block_depths
+    geometry = rules.geometry
+    blocks_by_depth: dict[int, list[StructuralBlock]] = defaultdict(list)
+    for block in analysis.blocks:
+        blocks_by_depth[depths.get(block.name, 0)].append(block)
+
+    placements: list[DevicePlacement] = []
+    x_cursor = 5
+    for depth in sorted(blocks_by_depth):
+        column_cursor = x_cursor
+        blocks = sorted(
+            blocks_by_depth[depth],
+            key=lambda block: (block.feedback, block.kind, block.name),
+        )
+        for block in blocks:
+            members = [state.problem.primitive(name) for name in block.members]
+            pmos = sorted(
+                (item for item in members if item.kind == DeviceKind.PMOS),
+                key=lambda item: (item.net_for("g"), item.name),
+            )
+            nmos = sorted(
+                (item for item in members if item.kind == DeviceKind.NMOS),
+                key=lambda item: (item.net_for("g"), item.name),
+            )
+            if len(pmos) + len(nmos) != len(members):
+                return None
+            if block.kind == "transmission_gate" and len(pmos) == 1 and len(nmos) == 1:
+                p_device = pmos[0]
+                n_device = nmos[0]
+                endpoints = {p_device.net_for("d"), p_device.net_for("s")}
+                p_orientation, n_orientation = _transmission_gate_orientations(
+                    p_device,
+                    n_device,
+                    min(endpoints),
+                    mirrored=rules.enables(DrawingRuleId.COMPLEMENTARY_TG_MIRROR),
+                )
+                placements.extend(
+                    (
+                        DevicePlacement(
+                            device=p_device.name,
+                            center=GridPoint(column_cursor, geometry.p_row),
+                            orientation=p_orientation,
+                        ),
+                        DevicePlacement(
+                            device=n_device.name,
+                            center=GridPoint(column_cursor, geometry.n_row),
+                            orientation=n_orientation,
+                        ),
+                    )
+                )
+            else:
+                for index, primitive in enumerate(pmos):
+                    placements.append(
+                        DevicePlacement(
+                            device=primitive.name,
+                            center=GridPoint(
+                                column_cursor + geometry.parallel_pitch * index,
+                                geometry.p_row,
+                            ),
+                            orientation=_preferred_orientation(state, primitive),
+                        )
+                    )
+                for index, primitive in enumerate(nmos):
+                    placements.append(
+                        DevicePlacement(
+                            device=primitive.name,
+                            center=GridPoint(
+                                column_cursor + geometry.parallel_pitch * index,
+                                geometry.n_row,
+                            ),
+                            orientation=_preferred_orientation(state, primitive),
+                        )
+                    )
+            width = max(len(pmos), len(nmos), 1) * geometry.parallel_pitch
+            column_cursor += width + 2
+        x_cursor = column_cursor + 2
+
+    placements.sort(key=lambda placement: placement.device)
+    expected = {primitive.name for primitive in state.problem.primitives}
+    if {placement.device for placement in placements} != expected:
+        return None
+    return tuple(placements)
+
+
 def _transmission_gate_placements(
     state: SchematicState,
     rules: DrawingRuleSet,
@@ -3555,6 +3772,29 @@ def _astar_path(
 
 def _distance_to_set(point: GridPoint, goals: set[GridPoint]) -> int:
     return min(point.manhattan_distance(goal) for goal in goals)
+
+
+def _signal_order_key(
+    state: SchematicState,
+    net: DrawingNet,
+    order: str,
+) -> tuple[int, int, int, str]:
+    """Return a deterministic priority key for one signal net."""
+
+    net_name = net.name
+    fanout = len(route_pin_points(state, net_name))
+    port = next((item for item in state.ports if item.net == net_name), None)
+    has_port = port is not None
+    right_output = port is not None and port.side == PortSide.RIGHT
+    if order == "ports-first":
+        return (0 if has_port else 1, 0, -fanout, net_name)
+    if order == "outputs-first":
+        return (0 if right_output else 1, 0 if has_port else 1, -fanout, net_name)
+    if order == "reverse":
+        return (0, 0 if has_port else 1, fanout, net_name[::-1])
+    if order != "fanout":
+        raise ValueError(f"unknown signal order {order!r}")
+    return (0, 0 if has_port else 1, -fanout, net_name)
 
 
 def _claim_route(
