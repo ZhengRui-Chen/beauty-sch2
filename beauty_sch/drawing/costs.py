@@ -243,10 +243,20 @@ def evaluate_partition(state: SchematicState) -> CostReport:
     )
 
 
-def evaluate_placement(state: SchematicState) -> CostReport:
-    """Evaluate grid legality and standard-cell schematic placement quality."""
+def evaluate_placement(
+    state: SchematicState,
+    *,
+    require_partition: bool = True,
+) -> CostReport:
+    """Evaluate grid legality and standard-cell schematic placement quality.
 
-    hard = list(evaluate_partition(state).hard_violations)
+    ``require_partition`` exists for the independent visual-program compiler,
+    whose semantic motifs may overlap and therefore cannot be represented by
+    the legacy non-overlapping :class:`Partition` contract.  The default keeps
+    the four-stage pipeline's historical validation behavior unchanged.
+    """
+
+    hard = list(evaluate_partition(state).hard_violations) if require_partition else []
     expected = {primitive.name for primitive in state.problem.primitives}
     placed_names = [placement.device for placement in state.placements]
     missing = sorted(expected - set(placed_names))
@@ -577,10 +587,17 @@ def evaluate_placement(state: SchematicState) -> CostReport:
 def evaluate_routing(
     state: SchematicState,
     rules: DrawingRuleSet = IEEE_PUBLICATION_RULES,
+    *,
+    require_partition: bool = True,
 ) -> CostReport:
     """Validate electrical connectivity and score orthogonal route aesthetics."""
 
-    hard = list(evaluate_placement(state).hard_violations)
+    hard = list(
+        evaluate_placement(
+            state,
+            require_partition=require_partition,
+        ).hard_violations
+    )
     allow_bulk_only_well = rules.enables(DrawingRuleId.BULK_ONLY_WELL_HIDDEN)
     mux_shared_data_nets = set(
         filter(
@@ -999,10 +1016,16 @@ def evaluate_routing(
 def evaluate_tidy(
     state: SchematicState,
     rules: DrawingRuleSet = IEEE_PUBLICATION_RULES,
+    *,
+    require_partition: bool = True,
 ) -> CostReport:
     """Score final polish while retaining routing legality as a hard gate."""
 
-    routing = evaluate_routing(state, rules)
+    routing = evaluate_routing(
+        state,
+        rules,
+        require_partition=require_partition,
+    )
     edges_by_net: dict[str, set[tuple[GridPoint, GridPoint]]] = {}
     for route in state.routes:
         net_edges = edges_by_net.setdefault(route.net, set())
@@ -1037,6 +1060,30 @@ def evaluate_tidy(
             CostComponent("route_polish", routing.total, 0.20),
         ),
     )
+
+
+def evaluate_scene_placement(state: SchematicState) -> CostReport:
+    """Evaluate a realized visual-program scene without legacy partitions."""
+
+    return evaluate_placement(state, require_partition=False)
+
+
+def evaluate_scene_routing(
+    state: SchematicState,
+    rules: DrawingRuleSet = IEEE_PUBLICATION_RULES,
+) -> CostReport:
+    """Validate routed scene geometry without requiring disjoint partitions."""
+
+    return evaluate_routing(state, rules, require_partition=False)
+
+
+def evaluate_scene_tidy(
+    state: SchematicState,
+    rules: DrawingRuleSet = IEEE_PUBLICATION_RULES,
+) -> CostReport:
+    """Validate and score a polished scene without legacy partitions."""
+
+    return evaluate_tidy(state, rules, require_partition=False)
 
 
 def evaluate_stage(

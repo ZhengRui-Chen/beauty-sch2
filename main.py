@@ -41,11 +41,19 @@ from beauty_sch.drawing import (
     PipelineConfig,
     SchematicSkin,
     SvgRenderer,
+    build_drawing_problem,
     built_in_registry,
     draw_subckt,
     write_pipeline_artifacts,
 )
 from beauty_sch.logging_utils import configure_logging, get_logger
+from beauty_sch.visual import (
+    EvaluationTier,
+    SemanticPipelineConfig,
+    realized_diagram_state,
+    synthesize_problem,
+    write_semantic_pipeline_artifacts,
+)
 
 APP_NAME = "beauty-sch"
 LOGO = """╔╗ ┌─┐┌─┐┬ ┬┌┬┐┬ ┬╔═╗┌─┐┬ ┬
@@ -152,6 +160,69 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("Wrote PNG: %s", args.png_out)
 
     if args.schematic_svg is not None or args.pipeline_dir is not None:
+        skins: dict[str, SchematicSkin] = {
+            "ieee": IeeeSkin(),
+            "classic": ClassicSkin(),
+            "debug": DebugSkin(),
+        }
+        skin = skins[args.skin]
+        drawing_rules = {
+            "ieee": IEEE_PUBLICATION_RULES,
+            "strict-no-crossing": STRICT_NO_CROSSING_RULES,
+            "diagnostic": DIAGNOSTIC_RULES,
+        }[args.rule_profile]
+        if args.compiler == "semantic":
+            semantic_result = synthesize_problem(
+                build_drawing_problem(subckt, net_role_rules=rules),
+                config=SemanticPipelineConfig(seed=args.seed),
+                rules=drawing_rules,
+            )
+            for tier in semantic_result.evaluation.tiers:
+                logger.info(
+                    "visual tier=%s required_violations=%d cost=%.4f",
+                    tier.tier.value,
+                    tier.required_violation_count,
+                    tier.cost,
+                )
+            if args.pipeline_dir is not None:
+                paths = write_semantic_pipeline_artifacts(
+                    semantic_result,
+                    args.pipeline_dir,
+                    renderer=SvgRenderer(skin=skin),
+                )
+                logger.info(
+                    "Wrote semantic visual artifacts: %s (%d snapshot files)",
+                    paths.output_dir,
+                    len(paths.snapshot_files),
+                )
+            if args.schematic_svg is not None:
+                args.schematic_svg.parent.mkdir(parents=True, exist_ok=True)
+                SvgRenderer(skin=skin).write(
+                    realized_diagram_state(semantic_result.final_diagram),
+                    args.schematic_svg,
+                )
+                logger.info("Wrote semantic schematic SVG: %s", args.schematic_svg)
+            required_findings = tuple(
+                finding
+                for tier_name in (
+                    EvaluationTier.ELECTRICAL,
+                    EvaluationTier.SEMANTIC,
+                )
+                for tier in (semantic_result.evaluation.tier(tier_name),)
+                if tier is not None
+                for finding in tier.findings
+                if finding.required
+            )
+            if required_findings:
+                for finding in required_findings:
+                    logger.error(
+                        "semantic drawing violation: %s %s",
+                        finding.code,
+                        "; ".join(finding.evidence),
+                    )
+                return 2
+            return 0
+
         defaults = PipelineConfig()
         config = PipelineConfig(
             partitioners=tuple(args.partitioner) or defaults.partitioners,
@@ -184,18 +255,8 @@ def main(argv: list[str] | None = None) -> int:
             config=config,
             registry=registry,
             net_role_rules=rules,
-            rules={
-                "ieee": IEEE_PUBLICATION_RULES,
-                "strict-no-crossing": STRICT_NO_CROSSING_RULES,
-                "diagnostic": DIAGNOSTIC_RULES,
-            }[args.rule_profile],
+            rules=drawing_rules,
         )
-        skins: dict[str, SchematicSkin] = {
-            "ieee": IeeeSkin(),
-            "classic": ClassicSkin(),
-            "debug": DebugSkin(),
-        }
-        skin = skins[args.skin]
         for snapshot in result.snapshots[1:]:
             logger.info(
                 "drawing stage=%s algorithm=%s hard_violations=%d cost=%.4f",
@@ -285,6 +346,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Run the drawing flow and write the final schematic SVG",
+    )
+    parser.add_argument(
+        "--compiler",
+        choices=("legacy", "semantic"),
+        default="legacy",
+        help="Drawing compiler: legacy four-stage flow or semantic visual synthesis",
     )
     parser.add_argument(
         "--pipeline-dir",

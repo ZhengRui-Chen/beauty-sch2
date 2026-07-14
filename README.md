@@ -1,7 +1,26 @@
 # beauty-sch
 
 A Python toolkit that turns a flat CDL/SPICE standard cell into an explainable,
-grid-based schematic.  The drawing path is an EDA-style flow:
+grid-based schematic.  The recommended compiler treats a schematic as a
+semantic visual language:
+
+```text
+CDL
+  → semantic motif recognition / CircuitVisualIR
+  → coordinate-free VisualProgram
+  → joint geometry and connection-representation synthesis
+  → lexicographic electrical / semantic / readability verification
+```
+
+`CircuitVisualIR` permits nested and overlapping claims such as mux trees,
+local state loops, fused selectors, and outer feedback. `VisualProgram` uses
+`HCHAIN`, `VSTACK`, `Mirror`, `Repeat`, and `Feedback` combinators and chooses
+wire, local-label, backbone, local-supply, or hidden presentation before exact
+coordinates exist. `RealizedDiagram` contains complete geometry but no legacy
+partition or stage marker.
+
+The earlier EDA-style path remains available as a low-level executor and
+regression baseline:
 
 ```text
 CDL → partition → place → route → tidy → skin/SVG
@@ -10,6 +29,60 @@ CDL → partition → place → route → tidy → skin/SVG
 Every stage is a typed plugin.  The state is immutable and serializable, every
 stage has an explicit cost breakdown, and electrical correctness is evaluated
 independently from visual quality.
+
+## Semantic visual compiler
+
+The recognizer, visual planner, joint synthesizer, evaluator, and reversible
+repairer are independent registry plugins. Every emitted artifact is typed,
+serializable, digestible, and observable:
+
+```python
+from pathlib import Path
+
+from beauty_sch.drawing import build_drawing_problem
+from beauty_sch.visual import (
+    SemanticPipelineConfig,
+    synthesize_problem,
+    write_semantic_pipeline_artifacts,
+)
+
+problem = build_drawing_problem(subckt)
+result = synthesize_problem(
+    problem,
+    config=SemanticPipelineConfig(repair_rounds=1, seed=7),
+)
+
+assert result.evaluation.selection_key[:2] == (0, 0)
+write_semantic_pipeline_artifacts(result, Path("artifacts/semantic-cell"))
+```
+
+Candidate selection is strictly lexicographic:
+
+```text
+electrical required violations
+→ semantic required violations
+→ ambiguity
+→ main-flow readability
+→ visual regularity
+→ compactness
+```
+
+Later objectives can never compensate for an earlier required violation. The
+artifact directory retains semantic IR, the selected visual program, every
+realization/verification event, candidate scores, and final SVG.
+
+See [the semantic visual compiler design](docs/semantic-visual-compiler.md) for
+the IR, ownership, grammar, joint realization, verification, and plugin
+contracts.
+
+The same flow is available from the CLI:
+
+```bash
+uv run python main.py tests/fixtures/cdl/valid/pipeline_tg_mux_tree4_x1.cdl \
+  --compiler semantic \
+  --pipeline-dir artifacts/semantic-mux4 \
+  --schematic-svg artifacts/semantic-mux4.svg
+```
 
 ## Quick start
 

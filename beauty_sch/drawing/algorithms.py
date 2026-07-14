@@ -588,6 +588,14 @@ class AStarRouter:
     use_net_labels: bool = True
     hide_bulk: bool = True
     local_label_nets: frozenset[str] = frozenset()
+    force_wire_nets: frozenset[str] = frozenset()
+    signal_priorities: tuple[tuple[str, int], ...] = ()
+    horizontal_corridors: tuple[tuple[str, int], ...] = ()
+    seed_paths: tuple[tuple[str, WirePath], ...] = ()
+    explicit_wired_terminals: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    explicit_labelled_terminals: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    label_display_texts: tuple[tuple[str, str], ...] = ()
+    protected_points: tuple[tuple[str, GridPoint], ...] = ()
     signal_order: str = "fanout"
     name: str = "astar"
 
@@ -604,6 +612,8 @@ class AStarRouter:
         for terminal_net in state.problem.nets:
             for _label, point in route_pin_points(state, terminal_net.name):
                 terminal_owners[point].add(terminal_net.name)
+        for protected_net, point in self.protected_points:
+            terminal_owners[point].add(protected_net)
         completed: dict[str, NetRoute] = {}
         allow_bulk_only_well = context.rules.enables(
             DrawingRuleId.BULK_ONLY_WELL_HIDDEN
@@ -718,7 +728,25 @@ class AStarRouter:
             for planned_label in plan.labelled_pins:
                 terminal_owners[planned_label.point].add(plan_net)
         signals = [net for net in state.problem.nets if net.role == NetRole.SIGNAL]
-        signals.sort(key=lambda net: _signal_order_key(state, net, self.signal_order))
+        signal_priorities = dict(self.signal_priorities)
+        horizontal_corridors = dict(self.horizontal_corridors)
+        configured_seed_paths: dict[str, list[WirePath]] = defaultdict(list)
+        for seed_net, seed_path in self.seed_paths:
+            configured_seed_paths[seed_net].append(seed_path)
+        explicit_wired_terminals = dict(self.explicit_wired_terminals)
+        explicit_labelled_terminals = dict(self.explicit_labelled_terminals)
+        label_display_texts = dict(self.label_display_texts)
+        for label_net, terminal_keys in self.explicit_labelled_terminals:
+            selected = set(terminal_keys)
+            for terminal, point in route_pin_points(state, label_net):
+                if terminal in selected:
+                    terminal_owners[point].add(label_net)
+        signals.sort(
+            key=lambda net: (
+                -signal_priorities.get(net.name, 0),
+                _signal_order_key(state, net, self.signal_order),
+            )
+        )
         for iteration, net in enumerate(signals, start=1):
             pins, hidden = _presentation_pins(
                 state,
@@ -727,16 +755,65 @@ class AStarRouter:
                 allow_bulk_only_well=allow_bulk_only_well,
             )
             rule_plan = routing_rule_plans.get(net.name)
+            if (
+                net.name in self.force_wire_nets
+                and rule_plan is not None
+                and rule_plan.labelled_pins
+            ):
+                rule_plan = None
             resolved_label_pins: tuple[_PlannedLabel, ...] = ()
-            seed_paths: tuple[WirePath, ...] = ()
-            if rule_plan is not None:
+            seed_paths = tuple(configured_seed_paths.get(net.name, ()))
+            anchor_seed_count = len(seed_paths)
+            must_connect_seeds = (True,) * len(seed_paths)
+            explicit_wires = explicit_wired_terminals.get(net.name)
+            explicit_labels = explicit_labelled_terminals.get(net.name)
+            if explicit_wires is not None or explicit_labels is not None:
+                all_pins = pins
+                wired_keys = set(explicit_wires or ())
+                labelled_keys = set(explicit_labels or ())
+                pins = tuple(item for item in all_pins if item[0] in wired_keys)
+                resolved_label_pins = tuple(
+                    _PlannedLabel(
+                        terminal=terminal,
+                        point=point,
+                        display_text=label_display_texts.get(net.name),
+                    )
+                    for terminal, point in all_pins
+                    if terminal in labelled_keys
+                )
+                if resolved_label_pins and pins:
+                    source_terminal, source_point = min(
+                        pins,
+                        key=lambda item: (
+                            not item[0].endswith((".d", ".s")),
+                            item[0],
+                        ),
+                    )
+                    resolved_label_pins = (
+                        _PlannedLabel(
+                            terminal=source_terminal,
+                            point=source_point,
+                            display_text=label_display_texts.get(net.name),
+                        ),
+                        *resolved_label_pins,
+                    )
+                rule_plan = None
+            elif rule_plan is not None:
                 if rule_plan.wired_terminals is not None:
                     pins = tuple(
                         item for item in pins if item[0] in rule_plan.wired_terminals
                     )
                 resolved_label_pins = rule_plan.labelled_pins
-                seed_paths = rule_plan.seed_paths
-            elif self.use_net_labels and _prefer_net_labels(state, net.name, pins):
+                seed_paths = (*seed_paths, *rule_plan.seed_paths)
+                must_connect_seeds = (
+                    *must_connect_seeds,
+                    *((not rule_plan.labelled_pins,) * len(rule_plan.seed_paths)),
+                )
+            elif (
+                self.use_net_labels
+                and net.name not in self.force_wire_nets
+                and _prefer_net_labels(state, net.name, pins)
+            ):
                 label_pins = tuple(
                     (terminal, point)
                     for terminal, point in pins
@@ -768,7 +845,7 @@ class AStarRouter:
                     context=context,
                 )
                 continue
-            elif self.use_net_labels:
+            elif self.use_net_labels and net.name not in self.force_wire_nets:
                 hybrid = _hybrid_gate_label_pins(state, net.name, pins)
                 if hybrid is not None:
                     pins, hybrid_label_pins = hybrid
@@ -800,18 +877,129 @@ class AStarRouter:
                     context=context,
                 )
                 continue
-            paths: list[WirePath] = list(seed_paths)
-            tree: set[GridPoint] = {
+            paths: list[WirePath] = []
+            tree: set[GridPoint] = set()
+            seed_point_groups: list[set[GridPoint]] = []
+            for seed_path in seed_paths:
+                seed_points = {
+                    point for edge in expand_path(seed_path) for point in edge
+                }
+                if not seed_points:
+                    seed_points.update(seed_path.points)
+                seed_point_groups.append(seed_points)
+                paths.append(seed_path)
+                tree.update(seed_points)
+                _claim_path(seed_path, net.name, edge_owner, point_owners)
+
+            # Add every seed before testing connectivity.  Several independent
+            # looking rule fragments can form one intended bus only after a
+            # later fragment is present; connecting eagerly makes asymmetric
+            # doglegs.  Labelled rule groups remain virtual islands, while
+            # configured feedback and unlabelled rule groups must form one
+            # physical component.
+            required_points = {
                 point
-                for path in seed_paths
-                for edge in expand_path(path)
-                for point in edge
+                for required, points in zip(
+                    must_connect_seeds,
+                    seed_point_groups,
+                    strict=True,
+                )
+                if required
+                for point in points
             }
+            seed_graph: nx.Graph[GridPoint] = nx.Graph()
+            for path in paths:
+                seed_graph.add_edges_from(expand_path(path))
+            required_components = sorted(
+                (
+                    set(component)
+                    for component in nx.connected_components(seed_graph)
+                    if set(component) & required_points
+                ),
+                key=lambda component: min(component),
+            )
+            if required_components:
+                connected = required_components[0]
+                for component in required_components[1:]:
+                    if component & connected:
+                        connected.update(component)
+                        continue
+                    seed_start, _goal = min(
+                        ((start, goal) for start in component for goal in connected),
+                        key=lambda pair: (
+                            pair[0].manhattan_distance(pair[1]),
+                            pair,
+                        ),
+                    )
+                    connector_points: tuple[GridPoint, ...] | None = None
+                    for expansion in (0, 6, 12):
+                        connector_points = _astar_path(
+                            start=seed_start,
+                            goals=connected,
+                            bounds=_expand_bounds(bounds, expansion),
+                            blocked=blocked,
+                            net=net.name,
+                            edge_owner=edge_owner,
+                            point_owners=point_owners,
+                            terminal_owners=terminal_owners,
+                            bend_penalty=self.bend_penalty,
+                            crossing_penalty=self.crossing_penalty,
+                            crossing_policy=context.rules.crossing_policy,
+                            preferred_corridor_y=horizontal_corridors.get(net.name),
+                        )
+                        if connector_points is not None:
+                            break
+                    if connector_points is None:
+                        continue
+                    connector = WirePath(connector_points)
+                    paths.append(connector)
+                    tree.update(connector_points)
+                    connected.update((*component, *connector_points))
+                    _claim_path(connector, net.name, edge_owner, point_owners)
+
+            terminal_points = {point for _terminal, point in pins}
+            for seed_path in seed_paths[:anchor_seed_count]:
+                for seed_endpoint in (
+                    seed_path.points[0],
+                    seed_path.points[-1],
+                ):
+                    if seed_endpoint in terminal_points:
+                        continue
+                    _anchor_label, anchor_point = min(
+                        pins,
+                        key=lambda item: (
+                            item[1].manhattan_distance(seed_endpoint),
+                            abs(item[1].x - seed_endpoint.x),
+                            item[0],
+                        ),
+                    )
+                    anchor_points: tuple[GridPoint, ...] | None = None
+                    for expansion in (0, 6, 12):
+                        anchor_points = _astar_path(
+                            start=anchor_point,
+                            goals={seed_endpoint},
+                            bounds=_expand_bounds(bounds, expansion),
+                            blocked=blocked,
+                            net=net.name,
+                            edge_owner=edge_owner,
+                            point_owners=point_owners,
+                            terminal_owners=terminal_owners,
+                            bend_penalty=self.bend_penalty,
+                            crossing_penalty=self.crossing_penalty,
+                            crossing_policy=context.rules.crossing_policy,
+                            preferred_corridor_y=horizontal_corridors.get(net.name),
+                        )
+                        if anchor_points is not None:
+                            break
+                    if anchor_points is None:
+                        continue
+                    anchor_path = WirePath(anchor_points)
+                    paths.append(anchor_path)
+                    tree.update(anchor_points)
+                    _claim_path(anchor_path, net.name, edge_owner, point_owners)
             if not tree:
                 tree = {pins[0][1]}
             remaining = [item for item in pins if item[1] not in tree]
-            for path in seed_paths:
-                _claim_path(path, net.name, edge_owner, point_owners)
             unrouted: list[str] = []
             while remaining:
                 label, target = min(
@@ -838,6 +1026,7 @@ class AStarRouter:
                         bend_penalty=self.bend_penalty,
                         crossing_penalty=self.crossing_penalty,
                         crossing_policy=context.rules.crossing_policy,
+                        preferred_corridor_y=horizontal_corridors.get(net.name),
                     )
                     if path_points is not None:
                         break
@@ -3785,8 +3974,8 @@ def _long_gate_input_rule_plans(
     for candidate in state.problem.nets:
         for _terminal, point in route_pin_points(state, candidate.name):
             terminal_owners[point].add(candidate.name)
-    for net_name in _long_gate_input_nets(state, rules):
-        if net_name not in selected_nets:
+    for net_name in sorted(selected_nets):
+        if not supports_hybrid_gate_labels(state.problem, net_name):
             continue
         pins = tuple(route_pin_points(state, net_name))
         port_pin = next(
@@ -5077,6 +5266,7 @@ def _astar_path(
     bend_penalty: float,
     crossing_penalty: float,
     crossing_policy: CrossingPolicy,
+    preferred_corridor_y: int | None = None,
 ) -> tuple[GridPoint, ...] | None:
     if start in goals:
         return (start,)
@@ -5125,6 +5315,12 @@ def _astar_path(
             step = 1.0
             if previous_direction and previous_direction != direction:
                 step += bend_penalty
+            if preferred_corridor_y is not None and direction == "h":
+                # A visual program may reserve an outer horizontal lane for a
+                # feedback relation.  This is a soft guide: terminal escape
+                # and obstacle legality still dominate, while long horizontal
+                # trunks are pulled toward the declared semantic corridor.
+                step += min(4.0, 0.2 * abs(neighbor.y - preferred_corridor_y))
             other_point_nets = point_owners.get(neighbor, set()) - {net}
             if other_point_nets:
                 if crossing_policy == CrossingPolicy.FORBID:

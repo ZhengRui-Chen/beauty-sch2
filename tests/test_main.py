@@ -95,3 +95,31 @@ def test_main_can_force_full_wires_and_visible_bulk(tmp_path: Path) -> None:
     svg = final_svg.read_text(encoding="utf-8")
     assert 'data-label="A"' not in svg
     assert 'data-terminal="MPA.b"' in svg
+
+
+def test_main_writes_semantic_visual_compiler_artifacts(tmp_path: Path) -> None:
+    import main
+
+    artifact_dir = tmp_path / "semantic"
+    final_svg = tmp_path / "mux.svg"
+    assert (
+        main.main(
+            [
+                "tests/fixtures/cdl/valid/pipeline_tg_mux_tree4_x1.cdl",
+                "--compiler",
+                "semantic",
+                "--pipeline-dir",
+                str(artifact_dir),
+                "--schematic-svg",
+                str(final_svg),
+            ]
+        )
+        == 0
+    )
+
+    assert final_svg.exists()
+    assert (artifact_dir / "semantic.json").exists()
+    assert (artifact_dir / "program.json").exists()
+    assert (artifact_dir / "evaluation.json").exists()
+    assert (artifact_dir / "events.json").exists()
+    assert (artifact_dir / "final.svg").exists()
