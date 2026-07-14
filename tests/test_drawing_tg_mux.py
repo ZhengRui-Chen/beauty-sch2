@@ -266,6 +266,38 @@ def test_conditioned_mux_sources_form_compact_recursive_chains() -> None:
         assert len(route.labels) == 3
 
 
+def test_four_input_tg_mux_uses_a_physical_tree_and_semantic_controls() -> None:
+    result = draw_subckt(_subckt("pipeline_tg_mux_tree4_x1.cdl"))
+    placed = result.snapshots[2].state
+    final = result.final_state
+    report = evaluate_routing(final)
+
+    assert result.snapshots[2].algorithm == "topology"
+    assert dict(placed.annotations)["placement_template"] == "tg-mux-tree"
+    assert result.quality.electrical_status == "PASS"
+    assert result.quality.hard_violations == ()
+    assert presentation_conflicts(final).total == 0
+    crossings = next(
+        component for component in report.components if component.name == "crossings"
+    )
+    assert crossings.value == 0.0
+    assert "unrelated=0" in crossings.evidence
+
+    for net in ("N_I0", "N_I1", "N_I2", "N_I3", "N_MUX0", "N_MUX1", "N_OUT"):
+        route = _route(final, net)
+        assert route.paths
+        assert route.labels == ()
+    assert {label.text for label in _route(final, "N_S0B").labels} == {"N_S0B"}
+    assert {label.visible_text for label in _route(final, "N_S0B").labels} == {"S0B"}
+    assert {label.text for label in _route(final, "N_S1B").labels} == {"N_S1B"}
+    assert {label.visible_text for label in _route(final, "N_S1B").labels} == {"S1B"}
+
+    xs = [placement.center.x for placement in placed.placements]
+    ys = [placement.center.y for placement in placed.placements]
+    assert max(xs) - min(xs) <= 28
+    assert max(ys) - min(ys) <= 56
+
+
 def test_tidy_turns_inward_mux_labels_away_from_graphics() -> None:
     result = draw_subckt(_subckt("pipeline_dual_tg_mux_x1.cdl"))
     routed = result.snapshots[3].state

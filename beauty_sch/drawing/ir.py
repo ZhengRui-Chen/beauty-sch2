@@ -196,12 +196,20 @@ class NetLabel:
     Multiple labels with the same ``text`` on one route denote a virtual
     connection: the renderer need not draw a wire between them.  ``side`` is
     only a presentation hint describing where the label extends from its
-    attachment point.
+    attachment point.  ``display_text`` may provide a human-facing alias while
+    ``text`` remains the exact CDL net name used for electrical validation.
     """
 
     point: GridPoint
     text: str
     side: PortSide = PortSide.RIGHT
+    display_text: str | None = None
+
+    @property
+    def visible_text(self) -> str:
+        """Return the publication label without changing electrical identity."""
+
+        return self.display_text or self.text
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,7 +304,9 @@ class SchematicState:
                 points.extend(path.points)
             for label in route.labels:
                 points.append(label.point)
-                points.extend(_text_extent_points(label.point, label.text, label.side))
+                points.extend(
+                    _text_extent_points(label.point, label.visible_text, label.side)
+                )
         if not points:
             return None
         return GridBounds(

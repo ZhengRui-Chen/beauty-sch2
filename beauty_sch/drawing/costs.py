@@ -440,6 +440,9 @@ def evaluate_placement(state: SchematicState) -> CostReport:
         if placement.device in expected
     ]
     whitespace = 0.0
+    aspect_ratio = 0.0
+    width = 0
+    height = 0
     if center_points:
         width = (
             max(point.x for point in center_points)
@@ -453,16 +456,26 @@ def evaluate_placement(state: SchematicState) -> CostReport:
         )
         target_area = max(1, len(center_points) * 18)
         whitespace = max(0.0, width * height / target_area - 1.0)
+        elongation = max(width / max(1, height), height / max(1, width))
+        # Publication schematics may be landscape or portrait, but an extreme
+        # one-dimensional strip is almost always a failed macro placement.
+        aspect_ratio = max(0.0, elongation / 4.0 - 1.0)
 
     return CostReport(
         stage=DrawingStage.PLACE,
         hard_violations=tuple(dict.fromkeys(hard)),
         components=(
-            CostComponent("hpwl", hpwl_norm, 0.35, f"HPWL={hpwl}"),
-            CostComponent("row_convention", row_penalty, 0.20),
-            CostComponent("gate_alignment", alignment, 0.20),
-            CostComponent("port_sides", port_penalty, 0.15),
+            CostComponent("hpwl", hpwl_norm, 0.30, f"HPWL={hpwl}"),
+            CostComponent("row_convention", row_penalty, 0.15),
+            CostComponent("gate_alignment", alignment, 0.15),
+            CostComponent("port_sides", port_penalty, 0.10),
             CostComponent("whitespace", whitespace, 0.10),
+            CostComponent(
+                "aspect_ratio",
+                aspect_ratio,
+                0.20,
+                f"device bounds={width}x{height}",
+            ),
         ),
     )
 

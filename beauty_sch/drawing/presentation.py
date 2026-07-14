@@ -120,7 +120,7 @@ def net_label_layout(label: NetLabel) -> TextLayout:
 
     return _directional_text_layout(
         point=label.point,
-        text=label.text,
+        text=label.visible_text,
         side=label.side,
         stub_length=NET_LABEL_STUB,
         horizontal_gap=HORIZONTAL_TEXT_GAP,
@@ -317,7 +317,7 @@ def _visible_text_items(
             key = f"label:{route_index}:{label_index}:{route.net}"
             if role == NetRole.POWER:
                 layout = port_text_layout(
-                    PortPlacement(label.text, label.point, PortSide.TOP),
+                    PortPlacement(label.visible_text, label.point, PortSide.TOP),
                     role,
                 )
             else:

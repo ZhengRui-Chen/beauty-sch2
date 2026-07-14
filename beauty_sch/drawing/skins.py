@@ -265,7 +265,7 @@ class IeeeSkin:
             elements = list(
                 self.render_port(
                     PortPlacement(
-                        net=label.text,
+                        net=label.visible_text,
                         point=label.point,
                         side=(
                             PortSide.TOP if role == NetRole.POWER else PortSide.BOTTOM
@@ -276,7 +276,7 @@ class IeeeSkin:
                 )
             )
             elements[0] = elements[0].replace(
-                f'id="port-{svg_id(label.text)}"',
+                f'id="port-{svg_id(label.visible_text)}"',
                 f'id="label-{svg_id(net)}-{index}" class="local-supply-label" '
                 f'data-net="{escape(net)}" data-label="{escape(label.text)}"',
             )
@@ -300,7 +300,7 @@ class IeeeSkin:
             'data-symbol-part="label-stub" />',
             f'<text class="net-label" x="{text_x:.2f}" y="{text_y:.2f}" '
             f'text-anchor="{layout.text_anchor}" fill="{color}" '
-            f'data-symbol-part="label-text">{escape(label.text)}</text>',
+            f'data-symbol-part="label-text">{escape(label.visible_text)}</text>',
             "</g>",
         )
 

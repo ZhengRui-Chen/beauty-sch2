@@ -62,6 +62,8 @@ Routes separate electrical meaning from visual presentation:
 - `paths` are physical orthogonal wires;
 - `junctions` are same-net electrical contacts and render as solid dots;
 - equal `NetLabel.text` values create a checked virtual connection;
+- optional `NetLabel.display_text` carries a readable alias such as `S0B`
+  without changing the exact CDL net identity used by electrical checks;
 - `hidden_terminals` can suppress MOS bulk pins, a polarity-correct bulk-only
   well port, or a port represented by a same-name label;
 - a clean different-net X crossing is not a connection; the publication skin
@@ -108,8 +110,8 @@ plugin that changes the original problem, schema, or any upstream-stage field.
 | Stage | Reference | Optimizing alternative |
 |---|---|---|
 | partition | `flat` | `connectivity`: weighted signal-net modularity; `structural`: motif-locked macro blocks plus residual logic dependencies; both retain the original primitives |
-| place | `cmos-row`: VDD top, PMOS upper row, NMOS lower row, shared gates aligned | `topology`: parallel banks across, series chains down, mirrored transmission gates, reciprocal-latch templates, symmetric TG-mux lanes, and compound motifs; `annealing`: seeded cost search |
-| route | `manhattan`: length-first obstacle-aware search | `astar`: bend/crossing-aware multi-source search; `negotiated`: deterministic fanout/port/reverse order trials with legality-first selection; all may choose checked labels and hidden bulks |
+| place | `cmos-row`: VDD top, PMOS upper row, NMOS lower row, shared gates aligned | `topology`: layered barycentric block ordering, parallel banks across, series chains down, mirrored transmission gates, reciprocal-latch templates, rooted TG-mux trees, and compound motifs; dense structural macros reserve extra routing channels; `annealing`: seeded cost search |
+| route | `manhattan`: length-first obstacle-aware search | `astar`: bend/crossing-aware multi-source search with unambiguous straight-through crossings; `negotiated`: deterministic fanout/local-first/port order trials with legality-first selection; recognized mux trees use a physical data tree and checked remote-control labels |
 | tidy | `noop` | `orthogonal`: remove repeated points, cycles, collinear points, and duplicate paths, then minimize text/text, text/symbol, text/wire, and text/stub collisions transactionally |
 
 `AStarRouter` and `ManhattanRouter` expose `use_net_labels` and `hide_bulk`.
@@ -134,6 +136,14 @@ remote select phases, and shared conditioned data use checked local labels.
 Unary conditioning stages before a shared data source are placed and routed as
 a compact source chain rather than falling back to depth-only placement.
 
+A multi-level TG network whose diffusion graph is a tree uses the same
+topology-first approach. Data-source inverters are ordered by external port,
+pass gates occupy successive tree levels, branch centers use monotone physical
+spines, and the output inverter sits at the root. Select phases are generated
+locally and labelled at remote TG gates, while every data diffusion net stays
+physically wired. Complement aliases are derived from inverter-chain parity,
+so an anonymous CDL net can render as `S0B` without being electrically renamed.
+
 The implementation is intentionally a complete baseline rather than a claim
 of optimality. KL/spectral partitioning, Euler-path CMOS placement, ILP
 placement, negotiated congestion, Steiner refinement, or learned aesthetics
@@ -147,7 +157,7 @@ evidence, and hard violations.
 | Stage | Soft aesthetic terms | Hard checks |
 |---|---|---|
 | partition | signal cut, balance, oversize, complementary-motif split, fragmentation | every primitive appears exactly once |
-| place | visible-pin HPWL, PMOS/NMOS convention, gate alignment, port side, whitespace | all devices/ports present; no symbol overlap; ports remain outside the device footprint |
+| place | visible-pin HPWL, PMOS/NMOS convention, gate alignment, port side, whitespace, excessive aspect ratio | all devices/ports present; no symbol overlap; ports remain outside the device footprint |
 | route | detour, crossing, bends, wire length, cycles, label use, non-gate label substitution | physical plus virtual-label connectivity; legal hidden pins; exact junctions; no ambiguous contacts, shared edges, symbol penetration, floating/dangling geometry, or ports inside the device footprint |
 | tidy | route cycles, short doglegs, canvas whitespace, categorized text/graphics collisions, route polish | all routing hard checks are recomputed |
 

@@ -237,7 +237,11 @@ def _residual_blocks(
     by_net: dict[str, list[str]] = {}
     for primitive in residual:
         for pin in primitive.pins:
-            if pin.terminal not in {"d", "s", "g"}:
+            # Gate nets express dependencies between logic stages; they do not
+            # make the stages one physical diffusion macro.  Including them
+            # here collapses an entire connected cell into one residual block
+            # and destroys the hierarchy needed by placement.
+            if pin.terminal not in {"d", "s"}:
                 continue
             if state.problem.net(pin.net).role in {NetRole.POWER, NetRole.GROUND}:
                 continue

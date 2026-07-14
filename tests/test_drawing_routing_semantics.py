@@ -42,8 +42,8 @@ def test_default_router_wires_reused_logic_inputs_and_hides_bulk() -> None:
     assert {label.point for label in routes["B"].labels} == {
         state.port("B").point,
         terminal_point(
-            state.problem.primitive("MNB"),
-            state.placement("MNB"),
+            state.problem.primitive("MPB"),
+            state.placement("MPB"),
             "g",
         ),
     }

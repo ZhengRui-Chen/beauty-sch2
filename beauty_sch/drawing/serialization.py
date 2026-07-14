@@ -94,6 +94,7 @@ def state_to_dict(state: SchematicState) -> dict[str, object]:
                         "point": _point_to_dict(label.point),
                         "text": label.text,
                         "side": label.side.value,
+                        "display_text": label.display_text,
                     }
                     for label in route.labels
                 ],
@@ -258,6 +259,15 @@ def state_from_dict(data: object) -> SchematicState:
                             _expect_str(
                                 _expect_dict(label, "route label").get("side"),
                                 "route label.side",
+                            )
+                        ),
+                        display_text=(
+                            None
+                            if _expect_dict(label, "route label").get("display_text")
+                            is None
+                            else _expect_str(
+                                _expect_dict(label, "route label").get("display_text"),
+                                "route label.display_text",
                             )
                         ),
                     )

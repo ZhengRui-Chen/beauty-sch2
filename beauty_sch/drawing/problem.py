@@ -213,7 +213,15 @@ def prefers_local_labels(problem: SchematicProblem, net: str) -> bool:
 
     gate_count, diffusion_count = signal_terminal_counts(problem, net)
     if gate_count == 0:
-        return not drawing_net.is_port and diffusion_count >= 3
+        # Diffusion-only nets normally carry the visible data path.  Replacing
+        # them with repeated local labels makes pass-gate trees unreadable.
+        return False
+    if (
+        gate_count >= 2
+        and diffusion_count == 2
+        and _external_inverter_chain_root(problem, net) is not None
+    ):
+        return True
     if diffusion_count == 0:
         if not drawing_net.is_port:
             return gate_count >= 2
@@ -248,8 +256,53 @@ def _inverter_generated_control_source(
 ) -> str | None:
     """Return the source net for an inverter-generated TG control, if any."""
 
-    gate_count, diffusion_count = signal_terminal_counts(problem, net)
-    if gate_count < 2 or diffusion_count != 2:
+    gate_count, _diffusion_count = signal_terminal_counts(problem, net)
+    if gate_count < 2:
+        return None
+
+    source = _inverter_driver_source(problem, net)
+    if source is None:
+        return None
+
+    consumers = [
+        primitive
+        for primitive in problem.primitives
+        if primitive.kind in {DeviceKind.NMOS, DeviceKind.PMOS}
+        and primitive.net_for("g") == net
+    ]
+    if not all(
+        problem.net(primitive.net_for(terminal)).role == NetRole.SIGNAL
+        for primitive in consumers
+        for terminal in ("d", "s")
+    ):
+        return None
+    return source
+
+
+def _external_inverter_chain_root(
+    problem: SchematicProblem,
+    net: str,
+) -> str | None:
+    """Return an external root reached through only static inverter stages."""
+
+    current = net
+    seen: set[str] = set()
+    while current not in seen:
+        seen.add(current)
+        source = _inverter_driver_source(problem, current)
+        if source is None:
+            break
+        current = source
+    if current in problem.ports and problem.net(current).role == NetRole.SIGNAL:
+        return current
+    return None
+
+
+def _inverter_driver_source(problem: SchematicProblem, net: str) -> str | None:
+    """Return the common gate net of a rail-connected CMOS inverter driver."""
+
+    _gate_count, diffusion_count = signal_terminal_counts(problem, net)
+    if diffusion_count != 2:
         return None
 
     drivers = [
@@ -279,21 +332,6 @@ def _inverter_generated_control_source(
         )
         if other_role != expected_role:
             return None
-
-    consumers = [
-        primitive
-        for primitive in problem.primitives
-        if primitive.kind in {DeviceKind.NMOS, DeviceKind.PMOS}
-        and primitive.net_for("g") == net
-    ]
-    if len(consumers) < 2:
-        return None
-    if not all(
-        problem.net(primitive.net_for(terminal)).role == NetRole.SIGNAL
-        for primitive in consumers
-        for terminal in ("d", "s")
-    ):
-        return None
     return next(iter(source_nets))
 
 

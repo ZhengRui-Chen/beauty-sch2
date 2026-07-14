@@ -130,7 +130,9 @@ class SvgRenderer:
                 points.extend(path.points)
             for label in route.labels:
                 points.append(label.point)
-                points.extend(_long_text_extent(label.point, label.text, label.side))
+                points.extend(
+                    _long_text_extent(label.point, label.visible_text, label.side)
+                )
             points.extend(route.junctions)
         if not points:
             return None
