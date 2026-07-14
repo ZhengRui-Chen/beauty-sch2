@@ -35,9 +35,11 @@ from beauty_sch.drawing import (
     analyze_structure,
     build_initial_state,
     built_in_registry,
+    decompose_cmos_block,
     draw_subckt,
     evaluate_placement,
     evaluate_quality,
+    layout_diffusion_topology,
     load_state,
     optimize_pipelines,
     state_digest,
@@ -108,6 +110,30 @@ def test_structural_analysis_preserves_devices_and_finds_transmission_gate() -> 
     members = {member for block in analysis.blocks for member in block.members}
     assert members == {primitive.name for primitive in state.problem.primitives}
     assert all(block.name for block in analysis.blocks)
+
+
+def test_cmos_diffusion_decomposition_exposes_series_and_parallel_geometry() -> None:
+    state = build_initial_state(_subckt("pipeline_nand2_x1.cdl"))
+    members = tuple(primitive.name for primitive in state.problem.primitives)
+
+    pair = decompose_cmos_block(state.problem, members)
+
+    assert pair is not None
+    assert pair.pull_up.width == 2
+    assert pair.pull_up.height == 1
+    assert pair.pull_down.width == 1
+    assert pair.pull_down.height == 2
+    assert {
+        slot.device for slot in layout_diffusion_topology(pair.pull_up.topology)
+    } == {
+        primitive.name
+        for primitive in state.problem.primitives
+        if primitive.kind == DeviceKind.PMOS
+    }
+    assert {slot.y for slot in layout_diffusion_topology(pair.pull_down.topology)} == {
+        0,
+        1,
+    }
 
 
 def test_structural_partitioner_is_a_replaceable_stage_with_annotations() -> None:

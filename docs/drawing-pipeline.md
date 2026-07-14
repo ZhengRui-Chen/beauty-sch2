@@ -36,6 +36,15 @@ gates, and connected residual logic.  It records block coverage, signal
 dependencies, feedback SCCs, and deterministic logic depth.  The electrical
 primitive list is never reduced or replaced.
 
+Residual complementary-CMOS blocks receive a second, non-destructive topology
+view. PMOS and NMOS diffusion terminals are interpreted as graph edges, then
+recursively decomposed at connected components and articulation nets into
+parallel and series operators. Placement consumes that tree directly: series
+devices form a diffusion chain, parallel branches form a bank, and the two
+networks share a gate-aligned envelope where possible. Unsupported or
+non-series-parallel networks keep the ordinary structural fallback; the CDL IR
+and partition membership are unchanged in both cases.
+
 `SchematicState` is frozen and contains tuples rather than mutable graphs. A
 later algorithm cannot mutate an earlier checkpoint. `state_to_dict()` writes a
 stable schema and `state_from_dict()` reconstructs it without loss.
@@ -110,8 +119,8 @@ plugin that changes the original problem, schema, or any upstream-stage field.
 | Stage | Reference | Optimizing alternative |
 |---|---|---|
 | partition | `flat` | `connectivity`: weighted signal-net modularity; `structural`: motif-locked macro blocks plus residual logic dependencies; both retain the original primitives |
-| place | `cmos-row`: VDD top, PMOS upper row, NMOS lower row, shared gates aligned | `topology`: layered barycentric block ordering, parallel banks across, series chains down, mirrored transmission gates, reciprocal-latch templates, rooted TG-mux trees, and compound motifs; dense structural macros reserve extra routing channels; `annealing`: seeded cost search |
-| route | `manhattan`: length-first obstacle-aware search | `astar`: bend/crossing-aware multi-source search with unambiguous straight-through crossings; `negotiated`: deterministic fanout/local-first/port order trials with legality-first selection; recognized mux trees use a physical data tree and checked remote-control labels |
+| place | `cmos-row`: VDD top, PMOS upper row, NMOS lower row, shared gates aligned | `topology`: layered barycentric block ordering, series-parallel diffusion trees, parallel banks across, series chains down, mirrored transmission gates, reciprocal-latch templates, rooted TG-mux trees, and compound motifs; small non-TG feedback SCCs become ordered micro-layers instead of one congested column; dense structural macros reserve extra routing channels; `annealing`: seeded cost search |
+| route | `manhattan`: length-first obstacle-aware search | `astar`: bend/crossing-aware multi-source search with unambiguous straight-through crossings; `negotiated`: deterministic fanout/local-first/port order trials plus reversible long-gate-input label actions, all selected legality-first by the independent evaluator; recognized mux trees use a physical data tree and checked remote-control labels |
 | tidy | `noop` | `orthogonal`: remove repeated points, cycles, collinear points, and duplicate paths, then minimize text/text, text/symbol, text/wire, and text/stub collisions transactionally |
 
 `AStarRouter` and `ManhattanRouter` expose `use_net_labels` and `hide_bulk`.
@@ -144,6 +153,23 @@ locally and labelled at remote TG gates, while every data diffusion net stays
 physically wired. Complement aliases are derived from inverter-chain parity,
 so an anonymous CDL net can render as `S0B` without being electrically renamed.
 
+Generic structural feedback is handled after SCC discovery instead of being
+forced into an ordinary acyclic depth. For a small SCC without transmission
+gates, every deterministic left-to-right ordering is scored for backward
+edges, external-input position, output position, and forward span. The best
+ordering becomes a sequence of micro-layers. Larger or TG-rich SCCs retain the
+compact block-level layout because expanding them blindly often trades local
+congestion for excessive width.
+
+Long primary-input gate buses are also an evaluated action, not a fixed style
+rule. The negotiated router first builds a fully wired baseline, then tries
+each eligible gate-only input independently and all eligible inputs together.
+An action removes only the long boundary lead, emits exact same-net labels at
+the port and local gate tree, and preserves physical data/state/feedback
+connections. Every variant is independently checked and scored; an illegal or
+worse action is automatically discarded. The selected action set is recorded
+as the `routing_variant` annotation for diagnosis and regression tests.
+
 The implementation is intentionally a complete baseline rather than a claim
 of optimality. KL/spectral partitioning, Euler-path CMOS placement, ILP
 placement, negotiated congestion, Steiner refinement, or learned aesthetics
@@ -157,7 +183,7 @@ evidence, and hard violations.
 | Stage | Soft aesthetic terms | Hard checks |
 |---|---|---|
 | partition | signal cut, balance, oversize, complementary-motif split, fragmentation | every primitive appears exactly once |
-| place | visible-pin HPWL, PMOS/NMOS convention, gate alignment, port side, whitespace, excessive aspect ratio | all devices/ports present; no symbol overlap; ports remain outside the device footprint |
+| place | presentation-aware visible-pin HPWL, primary-port lead length, structural-block shape, PMOS/NMOS convention, gate alignment, port side, whitespace, excessive aspect ratio | all devices/ports present; no symbol overlap; ports remain outside the device footprint |
 | route | detour, crossing, bends, wire length, cycles, label use, non-gate label substitution | physical plus virtual-label connectivity; legal hidden pins; exact junctions; no ambiguous contacts, shared edges, symbol penetration, floating/dangling geometry, or ports inside the device footprint |
 | tidy | route cycles, short doglegs, canvas whitespace, categorized text/graphics collisions, route polish | all routing hard checks are recomputed |
 
@@ -181,6 +207,12 @@ crossings are classified semantically: unrelated crossings are penalized,
 compact reciprocal-feedback crossings are allowed, and a separate cost records
 whether those crossings collide with the forward data lane. Candidate images
 and the four dimension scores remain part of the selection evidence.
+
+The new placement diagnostics intentionally name the geometric cause rather
+than only returning a scalar. `port_leads` reports the longest primary-input to
+device distances, and `block_shape` reports elongated partition envelopes.
+Presentation-aware HPWL excludes nets whose checked local-label policy already
+removes the global wire, keeping the placement and routing objectives aligned.
 
 `confidence` is evaluator coverage, not a second beauty score. Recognized
 series/parallel and transmission-gate motifs start near 0.96, while recognized

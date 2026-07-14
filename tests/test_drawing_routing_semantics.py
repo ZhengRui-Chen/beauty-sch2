@@ -12,9 +12,11 @@ from beauty_sch.drawing import (
     AStarRouter,
     DrawingRuleId,
     GridPoint,
+    NegotiatedRouter,
     NetLabel,
     Orientation,
     PipelineConfig,
+    StageContext,
     SvgRenderer,
     WirePath,
     built_in_registry,
@@ -53,6 +55,44 @@ def test_default_router_wires_reused_logic_inputs_and_hides_bulk() -> None:
         "MPB.b",
         "port:VDD",
     }
+
+
+def test_negotiated_router_can_accept_local_labels_for_long_gate_inputs() -> None:
+    placed = draw_subckt(_subckt("pipeline_nand2_x1.cdl")).snapshots[2].state
+    shifted = replace(
+        placed,
+        placements=tuple(
+            replace(
+                placement,
+                center=GridPoint(placement.center.x + 24, placement.center.y),
+            )
+            for placement in placed.placements
+        ),
+        ports=tuple(
+            port
+            if port.net in {"A", "B"}
+            else replace(port, point=GridPoint(port.point.x + 24, port.point.y))
+            for port in placed.ports
+        ),
+    )
+
+    routed = NegotiatedRouter(orders=("local-first",)).route(
+        shifted,
+        StageContext(),
+    )
+    report = evaluate_routing(routed)
+
+    assert report.hard_violations == ()
+    assert dict(routed.annotations)["routing_variant"] == "local-first:A+B"
+    for net in ("A", "B"):
+        route = next(item for item in routed.routes if item.net == net)
+        assert any(label.point == shifted.port(net).point for label in route.labels)
+    substitution = next(
+        component
+        for component in report.components
+        if component.name == "label_substitution"
+    )
+    assert substitution.value == 0.0
 
 
 def test_topology_placer_stacks_series_network_and_spreads_parallel_network() -> None:

@@ -331,7 +331,7 @@ def evaluate_placement(state: SchematicState) -> CostReport:
                     "device footprint"
                 )
 
-    pin_points: dict[str, list[GridPoint]] = {
+    device_pin_points: dict[str, list[GridPoint]] = {
         net.name: [] for net in state.problem.nets
     }
     hidden_terminals = {
@@ -345,9 +345,10 @@ def evaluate_placement(state: SchematicState) -> CostReport:
         for pin in primitive.pins:
             if f"{primitive.name}.{pin.terminal}" in hidden_terminals:
                 continue
-            pin_points[pin.net].append(
+            device_pin_points[pin.net].append(
                 terminal_point(primitive, placement, pin.terminal)
             )
+    pin_points = {net: list(points) for net, points in device_pin_points.items()}
     for port in state.ports:
         if port.net in pin_points and f"port:{port.net}" not in hidden_terminals:
             pin_points[port.net].append(port.point)
@@ -357,6 +358,11 @@ def evaluate_placement(state: SchematicState) -> CostReport:
     for net in state.problem.nets:
         if net.role != NetRole.SIGNAL:
             continue
+        # These nets are deliberately split into compact local wires joined by
+        # checked labels.  A global HPWL term would pull their driver toward a
+        # remote labelled sink and make placement disagree with routing.
+        if prefers_local_labels(state.problem, net.name):
+            continue
         points = pin_points[net.name]
         if len(points) < 2:
             continue
@@ -364,6 +370,32 @@ def evaluate_placement(state: SchematicState) -> CostReport:
         hpwl += max(point.x for point in points) - min(point.x for point in points)
         hpwl += max(point.y for point in points) - min(point.y for point in points)
     hpwl_norm = hpwl / max(1, active_nets * 12)
+
+    port_lead_values: list[tuple[float, str, int]] = []
+    for port in state.ports:
+        if port.net not in device_pin_points:
+            continue
+        if state.problem.net(port.net).role != NetRole.SIGNAL:
+            continue
+        anchors = device_pin_points[port.net]
+        if not anchors:
+            continue
+        distance = min(port.point.manhattan_distance(point) for point in anchors)
+        # Two grid units is the normal port-to-gate stub; allow up to four
+        # before treating a lead as a visible long-line defect.
+        port_lead_values.append((max(0, distance - 4) / 12, port.net, distance))
+    port_leads = (
+        fmean(value for value, _net, _distance in port_lead_values)
+        if port_lead_values
+        else 0.0
+    )
+    longest_port_leads = sorted(
+        port_lead_values,
+        key=lambda item: (-item[2], item[1]),
+    )[:3]
+    port_lead_evidence = ", ".join(
+        f"{net}={distance}" for _value, net, distance in longest_port_leads
+    )
 
     pmos = [
         placement
@@ -461,19 +493,81 @@ def evaluate_placement(state: SchematicState) -> CostReport:
         # one-dimensional strip is almost always a failed macro placement.
         aspect_ratio = max(0.0, elongation / 4.0 - 1.0)
 
+    placement_by_device = {
+        placement.device: placement
+        for placement in state.placements
+        if placement.device in expected
+    }
+    block_shape_values: list[tuple[float, str, int, int]] = []
+    for partition in state.partitions:
+        block_points = [
+            placement_by_device[member].center
+            for member in partition.members
+            if member in placement_by_device
+        ]
+        if len(block_points) < 4:
+            continue
+        block_width = (
+            max(point.x for point in block_points)
+            - min(point.x for point in block_points)
+            + 3
+        )
+        block_height = (
+            max(point.y for point in block_points)
+            - min(point.y for point in block_points)
+            + 3
+        )
+        block_elongation = max(
+            block_width / max(1, block_height),
+            block_height / max(1, block_width),
+        )
+        block_shape_values.append(
+            (
+                max(0.0, block_elongation / 3.0 - 1.0),
+                partition.name,
+                block_width,
+                block_height,
+            )
+        )
+    block_shape = (
+        fmean(value for value, _name, _width, _height in block_shape_values)
+        if block_shape_values
+        else 0.0
+    )
+    worst_block_shapes = sorted(
+        block_shape_values,
+        key=lambda item: (-item[0], item[1]),
+    )[:3]
+    block_shape_evidence = ", ".join(
+        f"{name}={block_width}x{block_height}"
+        for _value, name, block_width, block_height in worst_block_shapes
+    )
+
     return CostReport(
         stage=DrawingStage.PLACE,
         hard_violations=tuple(dict.fromkeys(hard)),
         components=(
-            CostComponent("hpwl", hpwl_norm, 0.30, f"HPWL={hpwl}"),
-            CostComponent("row_convention", row_penalty, 0.15),
-            CostComponent("gate_alignment", alignment, 0.15),
-            CostComponent("port_sides", port_penalty, 0.10),
-            CostComponent("whitespace", whitespace, 0.10),
+            CostComponent("hpwl", hpwl_norm, 0.22, f"physical HPWL={hpwl}"),
+            CostComponent(
+                "port_leads",
+                port_leads,
+                0.16,
+                port_lead_evidence,
+            ),
+            CostComponent(
+                "block_shape",
+                block_shape,
+                0.14,
+                block_shape_evidence,
+            ),
+            CostComponent("row_convention", row_penalty, 0.12),
+            CostComponent("gate_alignment", alignment, 0.12),
+            CostComponent("port_sides", port_penalty, 0.08),
+            CostComponent("whitespace", whitespace, 0.06),
             CostComponent(
                 "aspect_ratio",
                 aspect_ratio,
-                0.20,
+                0.10,
                 f"device bounds={width}x{height}",
             ),
         ),
@@ -763,9 +857,25 @@ def evaluate_routing(
                 if terminal.startswith("port:")
             )
         )
+        complete_gate_labels = (
+            net_route is not None
+            and supports_hybrid_gate_labels(state.problem, net.name)
+            and any(
+                label.point == point
+                for label in net_route.labels
+                for terminal, point in pins
+                if terminal.startswith("port:")
+            )
+            and all(
+                any(label.point == point for label in net_route.labels)
+                for terminal, point in pins
+                if not terminal.startswith("port:")
+            )
+        )
         preferred_label_net = bool(device_terminals) and (
             prefers_local_labels(state.problem, net.name)
             or hybrid_gate_labels
+            or complete_gate_labels
             or net.role in {NetRole.POWER, NetRole.GROUND}
             or (
                 rules.enables(DrawingRuleId.SHARED_MUX_DATA_LABELS)

@@ -20,6 +20,7 @@ from beauty_sch.drawing import (
     evaluate_partition,
     evaluate_routing,
     presentation_conflicts,
+    terminal_point,
 )
 from tests.test_drawing_pipeline import _subckt
 
@@ -291,6 +292,28 @@ def test_four_input_tg_mux_uses_a_physical_tree_and_semantic_controls() -> None:
     assert {label.visible_text for label in _route(final, "N_S0B").labels} == {"S0B"}
     assert {label.text for label in _route(final, "N_S1B").labels} == {"N_S1B"}
     assert {label.visible_text for label in _route(final, "N_S1B").labels} == {"S1B"}
+
+    control_devices = ("MP_S0B", "MN_S0B", "MP_S1B", "MN_S1B")
+    assert {placed.placement(device).center.x for device in control_devices} == {5}
+    for select, devices in (
+        ("S0", ("MP_S0B", "MN_S0B")),
+        ("S1", ("MP_S1B", "MN_S1B")),
+    ):
+        gate_points = tuple(
+            terminal_point(
+                placed.problem.primitive(device),
+                placed.placement(device),
+                "g",
+            )
+            for device in devices
+        )
+        assert (
+            min(
+                placed.port(select).point.manhattan_distance(point)
+                for point in gate_points
+            )
+            <= 4
+        )
 
     xs = [placement.center.x for placement in placed.placements]
     ys = [placement.center.y for placement in placed.placements]

@@ -26,6 +26,11 @@ from beauty_sch.drawing.costs import (
     score_tidy,
     simplify_path,
 )
+from beauty_sch.drawing.diffusion import (
+    ComplementaryDiffusionPair,
+    decompose_cmos_block,
+    layout_diffusion_topology,
+)
 from beauty_sch.drawing.ir import (
     DevicePlacement,
     DrawingNet,
@@ -59,7 +64,11 @@ from beauty_sch.drawing.rules import (
     DrawingRuleSet,
     GeometryProfile,
 )
-from beauty_sch.drawing.structure import StructuralBlock, analyze_structure
+from beauty_sch.drawing.structure import (
+    StructuralAnalysis,
+    StructuralBlock,
+    analyze_structure,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -578,6 +587,7 @@ class AStarRouter:
     crossing_penalty: float = 4.0
     use_net_labels: bool = True
     hide_bulk: bool = True
+    local_label_nets: frozenset[str] = frozenset()
     signal_order: str = "fanout"
     name: str = "astar"
 
@@ -691,7 +701,16 @@ class AStarRouter:
             completed[net.name] = route
             _claim_route(route, edge_owner, point_owners)
 
-        routing_rule_plans = _inverter_center_tap_rule_plans(state, context.rules)
+        routing_rule_plans = (
+            _long_gate_input_rule_plans(
+                state,
+                context.rules,
+                selected_nets=self.local_label_nets,
+            )
+            if self.use_net_labels and self.local_label_nets
+            else {}
+        )
+        routing_rule_plans.update(_inverter_center_tap_rule_plans(state, context.rules))
         routing_rule_plans.update(_dff_routing_rule_plans(state, context.rules))
         routing_rule_plans.update(_tg_mux_routing_rule_plans(state, context.rules))
         routing_rule_plans.update(_tg_mux_tree_routing_rule_plans(state, context.rules))
@@ -872,6 +891,7 @@ class NegotiatedRouter:
     orders: tuple[str, ...] = ("fanout", "local-first", "ports-first")
     use_net_labels: bool = True
     hide_bulk: bool = True
+    try_long_gate_input_labels: bool = True
     name: str = "negotiated"
 
     def route(self, state: SchematicState, context: StageContext) -> SchematicState:
@@ -879,18 +899,34 @@ class NegotiatedRouter:
 
         candidates: list[tuple[SchematicState, CostReport]] = []
         failures: list[str] = []
+        long_gate_inputs = (
+            _long_gate_input_nets(state, context.rules)
+            if self.use_net_labels and self.try_long_gate_input_labels
+            else ()
+        )
+        label_modes: list[frozenset[str]] = [frozenset()]
+        label_modes.extend(frozenset((net,)) for net in long_gate_inputs)
+        if len(long_gate_inputs) > 1:
+            label_modes.append(frozenset(long_gate_inputs))
         for order in self.orders:
-            try:
-                candidate = AStarRouter(
-                    signal_order=order,
-                    use_net_labels=self.use_net_labels,
-                    hide_bulk=self.hide_bulk,
-                ).route(state, context)
-            except (KeyError, ValueError) as error:
-                failures.append(f"{order}: {error}")
-                continue
-            report = score_routing(candidate, context.cost_model, context.rules)
-            candidates.append((candidate, report))
+            for local_label_nets in label_modes:
+                label_suffix = (
+                    "+".join(sorted(local_label_nets)) if local_label_nets else "wires"
+                )
+                variant = f"{order}:{label_suffix}"
+                try:
+                    candidate = AStarRouter(
+                        signal_order=order,
+                        use_net_labels=self.use_net_labels,
+                        hide_bulk=self.hide_bulk,
+                        local_label_nets=local_label_nets,
+                    ).route(state, context)
+                except (KeyError, ValueError) as error:
+                    failures.append(f"{variant}: {error}")
+                    continue
+                candidate = candidate.with_annotation("routing_variant", variant)
+                report = score_routing(candidate, context.cost_model, context.rules)
+                candidates.append((candidate, report))
         if not candidates:
             raise ValueError(
                 "negotiated router produced no candidate"
@@ -2483,8 +2519,11 @@ def _place_tg_mux_tree(
     geometry = rules.geometry
     row_delta = geometry.n_row - geometry.p_row
     data_delta = geometry.data_axis - geometry.p_row
-    lane_stride = max(12, row_delta + 7)
-    control_stride = max(4, row_delta)
+    lane_stride = max(11, row_delta + 7)
+    # Remote TG consumers are represented by checked labels.  Keep their
+    # phase generators in one input-side control bank instead of spreading
+    # them across the data-tree stages that no longer own a physical wire.
+    control_stride = max(10, row_delta + 6)
     first_data_p_row = (
         geometry.n_row + max(0, len(tree.control_inverters) - 1) * control_stride + 5
     )
@@ -2557,7 +2596,6 @@ def _place_tg_mux_tree(
         )
         placements.extend(gate_placements)
 
-    control_by_stage: dict[int, list[_StaticPlacementMotif]] = defaultdict(list)
     control_order = {
         control: index
         for index, control in enumerate(
@@ -2565,35 +2603,19 @@ def _place_tg_mux_tree(
         )
     }
     for control in tree.control_inverters:
-        controlled_distances = [
-            max(distances[net] for net in gate.endpoints)
-            for gate in tree.pass_gates
-            if frozenset((gate.pmos.net_for("g"), gate.nmos.net_for("g")))
-            == frozenset((*control.inputs, control.output))
-        ]
-        if not controlled_distances:
-            continue
-        stage = max_distance - max(controlled_distances) + 1
-        control_by_stage[stage].append(control)
-    for stage, controls in sorted(control_by_stage.items()):
-        for index, control in enumerate(
-            sorted(controls, key=lambda motif: motif.inputs)
-        ):
-            control_p_row = geometry.p_row + control_order[control] * control_stride
-            control_geometry = replace(
-                geometry,
-                p_row=control_p_row,
-                data_axis=control_p_row + data_delta,
-                n_row=control_p_row + row_delta,
-            )
-            control_placements, _width = _place_static_motif(
-                control,
-                x_cursor=source_x
-                + stage * stage_pitch
-                + index * (geometry.motif_pitch + 2),
-                geometry=control_geometry,
-            )
-            placements.extend(control_placements)
+        control_p_row = geometry.p_row + control_order[control] * control_stride
+        control_geometry = replace(
+            geometry,
+            p_row=control_p_row,
+            data_axis=control_p_row + data_delta,
+            n_row=control_p_row + row_delta,
+        )
+        control_placements, _width = _place_static_motif(
+            control,
+            x_cursor=source_x,
+            geometry=control_geometry,
+        )
+        placements.extend(control_placements)
 
     root_y = net_y[tree.root_net]
     output_p_row = root_y - data_delta
@@ -3129,28 +3151,9 @@ def _structured_cmos_placements(
     if not analysis.blocks:
         return None
 
-    depths = analysis.block_depths
     geometry = rules.geometry
-    blocks_by_depth: dict[int, list[StructuralBlock]] = defaultdict(list)
-    for block in analysis.blocks:
-        blocks_by_depth[depths.get(block.name, 0)].append(block)
-
     block_by_name = {block.name: block for block in analysis.blocks}
-    initial_layers = {
-        depth: [
-            block.name
-            for block in sorted(
-                blocks,
-                key=lambda item: (
-                    _structural_port_rank(state, item),
-                    item.feedback,
-                    item.kind,
-                    item.name,
-                ),
-            )
-        ]
-        for depth, blocks in blocks_by_depth.items()
-    }
+    initial_layers = _feedback_aware_structural_layers(state, analysis)
     adjacency: dict[str, set[str]] = {block.name: set() for block in analysis.blocks}
     for edge in analysis.edges:
         adjacency[edge.source].add(edge.target)
@@ -3215,6 +3218,153 @@ def _structured_cmos_placements(
     return tuple(placements)
 
 
+def _feedback_aware_structural_layers(
+    state: SchematicState,
+    analysis: StructuralAnalysis,
+) -> dict[int, list[str]]:
+    """Expand feedback SCCs into readable left-to-right micro-layers."""
+
+    block_by_name = {block.name: block for block in analysis.blocks}
+    graph: nx.DiGraph[str] = nx.DiGraph()
+    graph.add_nodes_from(block_by_name)
+    graph.add_edges_from((edge.source, edge.target) for edge in analysis.edges)
+    components = tuple(
+        sorted(
+            (
+                frozenset(component)
+                for component in nx.strongly_connected_components(graph)
+            ),
+            key=lambda component: min(component),
+        )
+    )
+    component_of = {
+        block_name: index
+        for index, component in enumerate(components)
+        for block_name in component
+    }
+    component_depth = {
+        index: min(analysis.block_depths.get(block_name, 0) for block_name in component)
+        for index, component in enumerate(components)
+    }
+    expand_component = {
+        index: len(component) <= 4
+        and all(
+            block_by_name[block_name].kind != "transmission_gate"
+            for block_name in component
+        )
+        for index, component in enumerate(components)
+    }
+    order_by_component = {
+        index: (
+            _linearize_feedback_component(
+                state,
+                analysis,
+                graph,
+                component,
+            )
+            if expand_component[index]
+            else tuple(sorted(component))
+        )
+        for index, component in enumerate(components)
+    }
+    depth_span: dict[int, int] = defaultdict(lambda: 1)
+    for index, order in order_by_component.items():
+        depth = component_depth[index]
+        span = len(order) if expand_component[index] else 1
+        depth_span[depth] = max(depth_span[depth], span)
+    depth_base: dict[int, int] = {}
+    column_cursor = 0
+    for depth in sorted(depth_span):
+        depth_base[depth] = column_cursor
+        column_cursor += depth_span[depth]
+
+    layers: dict[int, list[str]] = defaultdict(list)
+    for block_name in block_by_name:
+        component_index = component_of[block_name]
+        order = order_by_component[component_index]
+        offset = order.index(block_name) if expand_component[component_index] else 0
+        column = depth_base[component_depth[component_index]] + offset
+        layers[column].append(block_name)
+    return {
+        column: [
+            block.name
+            for block in sorted(
+                (block_by_name[name] for name in names),
+                key=lambda block: (
+                    _structural_port_rank(state, block),
+                    block.feedback,
+                    block.kind,
+                    block.name,
+                ),
+            )
+        ]
+        for column, names in sorted(layers.items())
+    }
+
+
+def _linearize_feedback_component(
+    state: SchematicState,
+    analysis: StructuralAnalysis,
+    graph: nx.DiGraph[str],
+    component: frozenset[str],
+) -> tuple[str, ...]:
+    """Choose the least-backward linear view of one feedback component."""
+
+    if len(component) == 1:
+        return (next(iter(component)),)
+    block_by_name = {block.name: block for block in analysis.blocks}
+    internal_edges = tuple(
+        edge
+        for edge in analysis.edges
+        if edge.source in component and edge.target in component
+    )
+    entry_weight = {
+        block_name: 3
+        * sum(
+            net in state.problem.ports
+            and infer_port_side(state.problem, net) == PortSide.LEFT
+            for net in block_by_name[block_name].inputs
+        )
+        + sum(source not in component for source in graph.predecessors(block_name))
+        for block_name in component
+    }
+    exit_weight = {
+        block_name: 3
+        * sum(
+            net in state.problem.ports
+            and infer_port_side(state.problem, net) == PortSide.RIGHT
+            for net in block_by_name[block_name].outputs
+        )
+        + sum(target not in component for target in graph.successors(block_name))
+        for block_name in component
+    }
+    if len(component) <= 8:
+        candidate_orders = tuple(itertools.permutations(sorted(component)))
+    else:
+        start = max(component, key=lambda name: (entry_weight[name], name))
+        candidate_orders = (
+            tuple(nx.dfs_preorder_nodes(graph.subgraph(component), start)),
+        )
+
+    def order_key(order: tuple[str, ...]) -> tuple[int, int, int, tuple[str, ...]]:
+        position = {block_name: index for index, block_name in enumerate(order)}
+        backward = sum(
+            position[edge.source] >= position[edge.target] for edge in internal_edges
+        )
+        boundary = sum(
+            entry_weight[block_name] * position[block_name]
+            + exit_weight[block_name] * (len(order) - 1 - position[block_name])
+            for block_name in order
+        )
+        span = sum(
+            abs(position[edge.target] - position[edge.source])
+            for edge in internal_edges
+        )
+        return backward, boundary, span, order
+
+    return min(candidate_orders, key=order_key)
+
+
 def _structural_port_rank(state: SchematicState, block: StructuralBlock) -> int:
     """Prefer source-port order when seeding block lane order."""
 
@@ -3234,6 +3384,14 @@ def _structural_block_width(
     """Return conservative horizontal width for one structural block."""
 
     members = [state.problem.primitive(name) for name in block.members]
+    diffusion_pair = (
+        decompose_cmos_block(state.problem, block.members)
+        if block.kind == "logic"
+        else None
+    )
+    if diffusion_pair is not None:
+        pitch = _structural_device_pitch(len(members), geometry)
+        return pitch * (diffusion_pair.width - 1) + geometry.motif_pitch
     p_count = sum(item.kind == DeviceKind.PMOS for item in members)
     n_count = sum(item.kind == DeviceKind.NMOS for item in members)
     columns = max(p_count, n_count, 1)
@@ -3303,6 +3461,20 @@ def _place_structural_block(
             ),
         )
 
+    diffusion_pair = (
+        decompose_cmos_block(state.problem, block.members)
+        if block.kind == "logic"
+        else None
+    )
+    if diffusion_pair is not None:
+        return _place_complementary_diffusion_pair(
+            state,
+            diffusion_pair,
+            x=x,
+            geometry=geometry,
+            member_count=len(members),
+        )
+
     pitch = _structural_device_pitch(len(members), geometry)
     n_row = geometry.n_row + (2 if len(members) >= 10 else 0)
     placements = [
@@ -3322,6 +3494,56 @@ def _place_structural_block(
         for index, primitive in enumerate(nmos)
     )
     return tuple(placements)
+
+
+def _place_complementary_diffusion_pair(
+    state: SchematicState,
+    pair: ComplementaryDiffusionPair,
+    *,
+    x: int,
+    geometry: GeometryProfile,
+    member_count: int,
+) -> tuple[DevicePlacement, ...]:
+    """Place a residual CMOS gate from its series-parallel diffusion trees."""
+
+    pitch = _structural_device_pitch(member_count, geometry)
+    stack_pitch = geometry.stack_pitch
+    shared_width = pair.width
+    pull_up_x_offset = (shared_width - pair.pull_up.width) // 2
+    pull_down_x_offset = (shared_width - pair.pull_down.width) // 2
+    pull_up_slots = layout_diffusion_topology(pair.pull_up.topology)
+    pull_down_slots = layout_diffusion_topology(pair.pull_down.topology)
+    pull_down_y = (
+        geometry.p_row
+        + (pair.pull_up.height - 1) * stack_pitch
+        + (geometry.n_row - geometry.p_row)
+    )
+    placements: list[DevicePlacement] = []
+    for slot in pull_up_slots:
+        primitive = state.problem.primitive(slot.device)
+        placements.append(
+            DevicePlacement(
+                device=slot.device,
+                center=GridPoint(
+                    x + (slot.x + pull_up_x_offset) * pitch,
+                    geometry.p_row + slot.y * stack_pitch,
+                ),
+                orientation=_vertical_orientation(primitive, slot.start_net),
+            )
+        )
+    for slot in pull_down_slots:
+        primitive = state.problem.primitive(slot.device)
+        placements.append(
+            DevicePlacement(
+                device=slot.device,
+                center=GridPoint(
+                    x + (slot.x + pull_down_x_offset) * pitch,
+                    pull_down_y + slot.y * stack_pitch,
+                ),
+                orientation=_vertical_orientation(primitive, slot.start_net),
+            )
+        )
+    return tuple(sorted(placements, key=lambda placement: placement.device))
 
 
 def _transmission_gate_placements(
@@ -3542,6 +3764,121 @@ def _tg_mux_tree_motif(
         static_motifs,
         transmission_gates,
     )
+
+
+def _long_gate_input_rule_plans(
+    state: SchematicState,
+    rules: DrawingRuleSet,
+    *,
+    selected_nets: frozenset[str],
+) -> dict[str, _NetRoutingRulePlan]:
+    """Replace only demonstrably long port leads with a local labelled tree.
+
+    The device-side gate sinks remain physically connected.  Only the long
+    boundary-to-first-gate segment is virtualized by two checked same-net
+    labels, giving the negotiated router a reversible candidate rather than a
+    cell-name-based decision.
+    """
+
+    plans: dict[str, _NetRoutingRulePlan] = {}
+    terminal_owners: dict[GridPoint, set[str]] = defaultdict(set)
+    for candidate in state.problem.nets:
+        for _terminal, point in route_pin_points(state, candidate.name):
+            terminal_owners[point].add(candidate.name)
+    for net_name in _long_gate_input_nets(state, rules):
+        if net_name not in selected_nets:
+            continue
+        pins = tuple(route_pin_points(state, net_name))
+        port_pin = next(
+            (item for item in pins if item[0] == f"port:{net_name}"),
+            None,
+        )
+        device_pins = tuple(item for item in pins if not item[0].startswith("port:"))
+        if port_pin is None or len(device_pins) < 2:
+            continue
+        anchor_terminal, anchor_point = min(
+            device_pins,
+            key=lambda item: (port_pin[1].manhattan_distance(item[1]), item[0]),
+        )
+        seed_paths: tuple[WirePath, ...] = ()
+        device_points = tuple(point for _terminal, point in device_pins)
+        if (
+            len({point.x for point in device_points}) == 1
+            or len({point.y for point in device_points}) == 1
+        ):
+            candidate_paths = _bus_paths(device_pins)
+            bus_points = {
+                point
+                for path in candidate_paths
+                for edge in expand_path(path)
+                for point in edge
+            }
+            if not any(
+                terminal_owners.get(point, set()) - {net_name} for point in bus_points
+            ):
+                seed_paths = candidate_paths
+                anchor_terminal = f"virtual:{net_name}:local"
+                anchor_point = _pin_center(device_pins, rules.geometry.data_axis)
+        wired_terminals = (
+            frozenset(terminal for terminal, _point in device_pins)
+            if seed_paths
+            else frozenset()
+        )
+        local_labels = (
+            (
+                _PlannedLabel(
+                    terminal=anchor_terminal,
+                    point=anchor_point,
+                    side=PortSide.LEFT,
+                ),
+            )
+            if seed_paths
+            else tuple(
+                _PlannedLabel(terminal=terminal, point=point)
+                for terminal, point in device_pins
+            )
+        )
+        plans[net_name] = _NetRoutingRulePlan(
+            wired_terminals=wired_terminals,
+            labelled_pins=(
+                _PlannedLabel(
+                    terminal=port_pin[0],
+                    point=port_pin[1],
+                    side=state.port(net_name).side,
+                ),
+                *local_labels,
+            ),
+            seed_paths=seed_paths,
+        )
+    return plans
+
+
+def _long_gate_input_nets(
+    state: SchematicState,
+    rules: DrawingRuleSet,
+) -> tuple[str, ...]:
+    """Return gate-only input nets whose nearest device lead is visibly long."""
+
+    if not rules.enables(DrawingRuleId.CONTROL_DATA_LABELS):
+        return ()
+    candidates: list[str] = []
+    for net in state.problem.nets:
+        if not supports_hybrid_gate_labels(state.problem, net.name):
+            continue
+        pins = tuple(route_pin_points(state, net.name))
+        port_pin = next(
+            (item for item in pins if item[0] == f"port:{net.name}"),
+            None,
+        )
+        device_pins = tuple(item for item in pins if not item[0].startswith("port:"))
+        if port_pin is None or len(device_pins) < 2:
+            continue
+        nearest_distance = min(
+            port_pin[1].manhattan_distance(point) for _terminal, point in device_pins
+        )
+        if nearest_distance > 12:
+            candidates.append(net.name)
+    return tuple(sorted(candidates))
 
 
 def _inverter_center_tap_rule_plans(
